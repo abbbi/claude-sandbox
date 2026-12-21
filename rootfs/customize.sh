@@ -37,6 +37,17 @@ echo "sandbox" > "$root/etc/hostname"
 printf '127.0.0.1 localhost sandbox\n::1 localhost\n' > "$root/etc/hosts"
 echo 'LANG=C.UTF-8' > "$root/etc/default/locale"
 printf 'export LANG=C.UTF-8\n' > "$root/etc/profile.d/sandbox.sh"
+
+# colored prompt with a red [sbx] marker. Debian's skel ~/.bashrc sets PS1
+# itself, so source this at the end of both the system and the user bashrc.
+cat > "$root/etc/sandbox-prompt.bash" <<'EOF'
+if [ "$(id -u)" -eq 0 ]; then _sbx_u='\[\e[1;31m\]'; else _sbx_u='\[\e[1;32m\]'; fi
+PS1='\[\e[1;31m\][sbx]\[\e[0m\] '"$_sbx_u"'\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+unset _sbx_u
+EOF
+for rc in "$root/etc/bash.bashrc" "$root/home/$user/.bashrc"; do
+    printf '\n[ -r /etc/sandbox-prompt.bash ] && . /etc/sandbox-prompt.bash\n' >> "$rc"
+done
 : > "$root/etc/fstab"
 if [ -f "$root/usr/share/zoneinfo/$tz" ]; then
     ln -sf "/usr/share/zoneinfo/$tz" "$root/etc/localtime"
