@@ -61,9 +61,11 @@ By default the VM can reach only DNS and TCP ports in `ALLOW_PORTS` (default
 services (Jenkins, GitLab over https) work; ssh, SMB, databases and the like
 do not. The host itself is never reachable (loopback and all of its
 addresses), except for DNS. `BLOCKED_NETWORKS` lists addresses, CIDR networks
-or host names that are denied on every port, overriding `ALLOW_PORTS`; host
-names are resolved when the VM starts. Both are read at VM start (stop the VM
-to apply changes).
+or host names that are denied on every port, overriding `ALLOW_PORTS`.
+`ALLOWED_NETWORKS` (same syntax) are allowed on every port and protocol,
+overriding both. The host stays blocked even if it is in `ALLOWED_NETWORKS`.
+Host names are resolved when the VM starts; all of these are read at VM
+start (stop the VM to apply changes).
 
 `--share-network` (with `shell`, `run`, `enter`, `exec`) boots the VM without
 the filter: everything is reachable, the host included (at 10.0.2.2). Like
@@ -76,7 +78,7 @@ the running VM is refused; without it a session attaches to whatever runs
 
 `sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the
 image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`,
-`ALLOW_PORTS`, `BLOCKED_NETWORKS` at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
+`ALLOW_PORTS`, `BLOCKED_NETWORKS`, `ALLOWED_NETWORKS` at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
 environment variables. `CLAUDE_SANDBOX_VERBOSE=1` prints the boot time.
 
 Image user (name, uid, gid) and timezone are taken from the build host.
@@ -100,9 +102,10 @@ Image user (name, uid, gid) and timezone are taken from the build host.
   then `exec sshd`.
 - **Network**: two NICs. Outbound traffic goes through `passt`. Filtered,
   passt runs inside a private network namespace created rootless by `pasta`,
-  where an nftables ruleset (`nft.rules` in the state dir) allows DNS and
-  `ALLOW_PORTS` and rejects the host's addresses, `BLOCKED_NETWORKS` and
-  everything else. Both run with `--no-map-gw` and pasta forwards no ports,
+  where an nftables ruleset (`nft.rules` in the state dir) decides, first
+  match wins: DNS allowed, the host's addresses rejected, `ALLOWED_NETWORKS`
+  allowed, `BLOCKED_NETWORKS` rejected, TCP to `ALLOW_PORTS` allowed, the
+  rest rejected. Both run with `--no-map-gw` and pasta forwards no ports,
   so the gateway never leads to the host; only DNS to 10.0.2.3 is forwarded
   to the host's resolver. With `--share-network` passt runs directly, gateway
   mapped to the host. ssh comes in over a second, `restrict=on` qemu
@@ -139,6 +142,7 @@ your credentials), and it has outbound network access. It is isolation for
 the rest of your host, not for those.
 
 Network-wise (without `--share-network`) the VM reaches the host only for
-DNS, and other machines only on `ALLOW_PORTS`. A port is not a protocol:
+DNS, and other machines only on `ALLOW_PORTS` (`ALLOWED_NETWORKS`: on any
+port). A port is not a protocol:
 anything listening on an allowed port is reachable, and traffic can be
 tunnelled through it. DNS queries go out unfiltered.
