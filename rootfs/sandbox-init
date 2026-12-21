@@ -1,0 +1,47 @@
+#!/bin/bash
+# PID 1 of the sandbox VM. Replaces systemd: mount the basics, mount the
+# host shares, then become sshd. Network is configured by the kernel
+# (ip= on the cmdline), so no userspace network tooling is needed.
+#
+# The host passes per-instance settings through the 9p share "sbx"
+# (its state dir), file "env": SBX_NAME, SBX_WORK, SBX_CLAUDE_DIR.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc  proc  /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs  -o mode=1777,nosuid,nodev tmpfs /dev/shm
+mount -t tmpfs  -o mode=755,nosuid,nodev  tmpfs /run
+mount -t tmpfs  -o mode=1777,nosuid,nodev tmpfs /tmp
+ln -sf /proc/self/fd /dev/fd
+
+p9() { mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000,cache=mmap,access=any "$1" "$2"; }
+
+SBX_NAME=sandbox
+mkdir -p /run/sandbox
+if p9 sbx /run/sandbox && [ -f /run/sandbox/env ]; then
+    . /run/sandbox/env
+fi
+echo "$SBX_NAME" > /proc/sys/kernel/hostname
+
+user=$(cat /etc/sandbox-user)              # written by customize.sh at build time
+home=$(getent passwd "$user" | cut -d: -f6)
+
+# Project directory and ~/.claude, mounted at the same absolute paths as on the host.
+if [ -n "${SBX_WORK:-}" ]; then
+    mkdir -p "$SBX_WORK"
+    p9 work "$SBX_WORK" || echo "sandbox-init: mounting $SBX_WORK failed" >&2
+fi
+if [ -n "${SBX_CLAUDE_DIR:-}" ]; then
+    mkdir -p "$SBX_CLAUDE_DIR"
+    p9 claude "$SBX_CLAUDE_DIR" || echo "sandbox-init: mounting $SBX_CLAUDE_DIR failed" >&2
+fi
+# ~/.claude.json is a single file (no 9p share possible): per-boot copy
+if [ -f /run/sandbox/claude.json ] && [ -n "$home" ]; then
+    install -m 600 -o "$user" -g "$user" /run/sandbox/claude.json "$home/.claude.json"
+fi
+
+echo "sandbox-init: up $(cut -d' ' -f1 /proc/uptime)s" > /dev/ttyS0
+mkdir -p /run/sshd
+exec /usr/sbin/sshd -D -e
