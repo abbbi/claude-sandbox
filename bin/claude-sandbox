@@ -16,6 +16,11 @@
 #   overlay it is used automatically; --no-persist boots a throwaway VM
 #   instead. Delete the overlay to reset.
 #
+#   --share-network (anywhere before "--"): no network filter; the VM can
+#   reach everything, the host included. Without it, the VM reaches only TCP
+#   ALLOW_PORTS (default 80 443) and DNS, never the host, never
+#   BLOCKED_NETWORKS. Applies to the whole VM: it must not be running yet.
+#
 #   --share-env (run, enter): pass the host's exported environment into the
 #   session, except host-specific variables (HOME, PATH, SSH_*, XDG_RUNTIME_DIR,
 #   LD_*, ...). The guest's login scripts run afterwards and win (e.g. LANG).
@@ -40,6 +45,10 @@ BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
 PERSIST_DIR=${CLAUDE_SANDBOX_PERSIST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox}
 PERSIST=${CLAUDE_SANDBOX_PERSIST:-auto}   # 1, 0, or auto: 1 if the root already has an overlay
 SHARE_ENV=0
+SHARE_NET=${CLAUDE_SANDBOX_SHARE_NETWORK:-auto}   # 1, 0, or auto: attach to either, boot filtered
+ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
+BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
+NS_DNS=169.254.1.53   # DNS address inside the filter namespace (pasta forwards it to the host's resolver)
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
 ms() { date +%s%3N; }
@@ -121,12 +130,98 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
         for _ in $(seq "$tries"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
         kill -9 "$pid" 2>/dev/null || true
     fi
-    # passt exits by itself once qemu is gone (--one-off); this covers a
-    # failed start
-    if pid=$(cat "$st/passt.pid" 2>/dev/null) && grep -qa passt "/proc/$pid/cmdline" 2>/dev/null; then
-        kill "$pid" 2>/dev/null || true
+    # passt (and pasta around it) exit by themselves once qemu is gone
+    # (--one-off); this covers a failed start
+    local f
+    for f in passt pasta; do
+        if pid=$(cat "$st/$f.pid" 2>/dev/null) && grep -qa "$f" "/proc/$pid/cmdline" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -f "$st/qemu.pid" "$st/passt.pid" "$st/pasta.pid" "$st/passt.sock" "$st/nft.rules" "$st/sharenet" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
+}
+
+# nftables ruleset for the filter namespace: DNS to pasta's forwarder, then
+# TCP to ALLOW_PORTS, except to the host's own addresses and BLOCKED_NETWORKS
+# (those win over the ports). Everything else is rejected.
+nft_rules() {
+    local e a deny=() ports
+    # the host: loopback and every address it has (LAN, docker bridges, ...)
+    deny+=(127.0.0.0/8)
+    a=$( (command -v ip || echo /usr/sbin/ip) | head -1)
+    [ -x "$a" ] || die "ip (iproute2) not found"
+    mapfile -t -O "${#deny[@]}" deny < <("$a" -4 -o addr show | awk '{sub(/\/.*/, "", $4); if ($4 !~ /^127\./) print $4}')
+    for e in $BLOCKED_NETWORKS; do
+        if [[ $e =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]]; then
+            deny+=("$e")
+        elif [[ $e == *:* ]]; then
+            echo "claude-sandbox: BLOCKED_NETWORKS: ignoring IPv6 $e (the VM has no IPv6)" >&2
+        else   # host name: its addresses now
+            a=$(getent ahostsv4 "$e" | awk '{print $1}' | sort -u)
+            [ -n "$a" ] || die "BLOCKED_NETWORKS: cannot resolve $e"
+            mapfile -t -O "${#deny[@]}" deny <<< "$a"
+        fi
+    done
+    for e in $ALLOW_PORTS; do
+        [[ $e =~ ^[0-9]+(-[0-9]+)?$ ]] || die "ALLOW_PORTS: not a port or range: $e"
+    done
+    ports=$(echo $ALLOW_PORTS | tr ' ' ,)
+    cat <<EOF
+table ip sbx {
+    set deny {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { $(printf '%s\n' "${deny[@]}" | sort -u | paste -sd, -) }
+    }
+    chain out {
+        type filter hook output priority filter; policy drop;
+        ip daddr $NS_DNS meta l4proto { tcp, udp } th dport 53 accept
+        ip daddr @deny jump refuse
+        ${ports:+tcp dport { $ports \} accept}
+        jump refuse
+    }
+    chain refuse {
+        meta l4proto tcp reject with tcp reset
+        reject
+    }
+}
+EOF
+}
+
+# Start the VM's network backend: passt, listening on $st/passt.sock.
+# Filtered (default): passt runs in a private network namespace made by pasta
+# (rootless) that carries the nftables rules above. pasta: --no-map-gw and no
+# port forwarding in either direction (-T/-U default to forwarding the
+# namespace's loopback to the host's), so the namespace reaches the host only
+# for DNS. Shared (--share-network): plain passt, gateway 10.0.2.2 = host.
+start_net() {   # start_net <statedir>
+    local st=$1 nft pid deadline
+    local passt=(passt -4 --one-off -a 10.0.2.15 -n 24 -g 10.0.2.2 --dns-forward 10.0.2.3
+                 --socket "$st/passt.sock" -P "$st/passt.pid")
+    if [ "$SHARE_NET" = 1 ]; then
+        "${passt[@]}" -q >/dev/null {startfd}>&- {sessfd}>&- || return 1
+        : > "$st/sharenet"
+        return 0
     fi
-    rm -f "$st/qemu.pid" "$st/passt.pid" "$st/passt.sock" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
+    command -v pasta >/dev/null || die "pasta not found (package passt)"
+    nft=$( (command -v nft || echo /usr/sbin/nft) | head -1)
+    [ -x "$nft" ] || die "nft not found (package nftables), or use --share-network"
+    (nft_rules) > "$st/nft.rules" || return 1   # subshell: a die there still cleans up
+    # passt in the foreground, not quiet: "You can now start qemu" = ready.
+    # setsid: no SIGHUP/SIGINT from this terminal (other sessions may share the
+    # VM); the lock fds must not leak into these long-lived processes.
+    setsid pasta -f -q -4 --config-net --no-map-gw --dns-forward "$NS_DNS" -t none -u none -T none -U none -- \
+        sh -c '"$1" -f "$2" || exit 1; shift 2; exec "$@"' sh "$nft" "$st/nft.rules" \
+        "${passt[@]}" -f --no-map-gw --dns-host "$NS_DNS" \
+        </dev/null >"$st/net.log" 2>&1 {startfd}>&- {sessfd}>&- &
+    pid=$!; echo "$pid" > "$st/pasta.pid"
+    deadline=$(( $(ms) + 5000 ))
+    until grep -q 'You can now start' "$st/net.log"; do
+        kill -0 "$pid" 2>/dev/null || { echo "claude-sandbox: network setup failed:" >&2; cat "$st/net.log" >&2; return 1; }
+        [ "$(ms)" -lt "$deadline" ] || { echo "claude-sandbox: network setup timed out, see $st/net.log" >&2; return 1; }
+        sleep 0.003
+    done
 }
 
 boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
@@ -135,6 +230,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     [ -f "$IMG_DIR/vmlinux" ] && [ -f "$IMG_DIR/rootfs.ext4" ] || die "no image in $IMG_DIR (run build-kernel.sh / build-rootfs.sh)"
     [ -r /dev/kvm ] || die "/dev/kvm not accessible"
     command -v passt >/dev/null || die "passt not found (package passt)"
+    [ "$SHARE_NET" != auto ] || SHARE_NET=0
     stop_vm "$st"
     name=$(basename "$root" | tr -c 'A-Za-z0-9-\n' '-' | cut -c1-63)
     {
@@ -163,14 +259,10 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
                                      -device virtio-9p-device,fsdev=claude,mount_tag=claude)
 
     # Networking, two NICs (the guest tells them apart by MAC, see sandbox-init):
-    # - internet via passt: --no-map-gw keeps the gateway from leading to the
-    #   host's loopback; only DNS to 10.0.2.3 is forwarded to the host's
-    #   resolver. Other machines stay reachable. No inbound ports.
+    # - outbound via passt (see start_net), DNS at 10.0.2.3. No inbound ports.
     # - ssh via slirp with restrict=on: the guest cannot send anything out on
     #   it, only the hostfwd comes in (port 0: slirp picks a free one).
-    passt -q -4 --one-off --no-map-gw -a 10.0.2.15 -n 24 -g 10.0.2.2 --dns-forward 10.0.2.3 \
-          --socket "$st/passt.sock" -P "$st/passt.pid" >/dev/null \
-        || { stop_vm "$st"; die "passt failed to start"; }
+    start_net "$st" || { stop_vm "$st"; die "network backend failed to start"; }
 
     qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
@@ -241,6 +333,11 @@ session() {   # session <root> <cwd> <remote command>
         elif [ "$PERSIST" = 0 ] && [ -e "$st/persist" ]; then
             die "VM for $root is already running with persistence (stop it first)"
         fi
+        if [ "$SHARE_NET" = 1 ] && [ ! -e "$st/sharenet" ]; then
+            die "VM for $root is already running with the network filter (stop it first)"
+        elif [ "$SHARE_NET" = auto ] && [ -e "$st/sharenet" ]; then
+            echo "claude-sandbox: note: this VM runs with --share-network (no network filter)" >&2
+        fi
     else
         if [ "$PERSIST" = auto ]; then   # persistent once used: an overlay exists
             if [ -f "$(overlay_path "$root")" ]; then PERSIST=1; else PERSIST=0; fi
@@ -290,6 +387,7 @@ for a in "$@"; do
             --persist) PERSIST=1; continue ;;
             --no-persist) PERSIST=0; continue ;;
             --share-env) SHARE_ENV=1; continue ;;
+            --share-network) SHARE_NET=1; continue ;;
         esac
     fi
     [ "$a" != -- ] || seen_dd=1
@@ -326,8 +424,9 @@ case $cmd in
     list)
         for st in "$RUNTIME"/*/; do
             [ -f "$st/root" ] && running "$st" || continue
-            printf '%-8s port %-6s %-8s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" \
-                "$([ -e "$st/persist" ] && echo persist || echo -)" "$(cat "$st/root")"
+            printf '%-8s port %-6s %-8s %-9s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" \
+                "$([ -e "$st/persist" ] && echo persist || echo -)" \
+                "$([ -e "$st/sharenet" ] && echo net-open || echo net-filt)" "$(cat "$st/root")"
         done ;;
     list-persistent)
         # size on disk, last use (overlay mtime), state, root, overlay file

@@ -12,7 +12,7 @@ directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 echo "source $(pwd)/shell/claude-sandbox.bash" >> ~/.bashrc
 ```
 
-Requirements: `qemu-system-x86_64` (≥ 7.2), `passt`, `mmdebstrap`, e2fsprogs, `socat`, kernel
+Requirements: `qemu-system-x86_64` (≥ 7.2), `passt` (passt and pasta), `nftables`, `iproute2`, `mmdebstrap`, e2fsprogs, `socat`, kernel
 build tools, read/write access to `/dev/kvm`.
 
 ## Usage
@@ -54,11 +54,29 @@ running VM is refused until it is stopped.
 Add `--share-env` to `run` or `enter` to pass your exported host environment
 into that session (for example API keys or proxy settings).
 
+### Network filter
+
+By default the VM can reach only DNS and TCP ports in `ALLOW_PORTS` (default
+`80 443`) on any address, so the Anthropic API, web sites and internal web
+services (Jenkins, GitLab over https) work; ssh, SMB, databases and the like
+do not. The host itself is never reachable (loopback and all of its
+addresses), except for DNS. `BLOCKED_NETWORKS` lists addresses, CIDR networks
+or host names that are denied on every port, overriding `ALLOW_PORTS`; host
+names are resolved when the VM starts. Both are read at VM start (stop the VM
+to apply changes).
+
+`--share-network` (with `shell`, `run`, `enter`, `exec`) boots the VM without
+the filter: everything is reachable, the host included (at 10.0.2.2). Like
+`--persist` it applies to the whole VM: an explicit flag that does not match
+the running VM is refused; without it a session attaches to whatever runs
+(with a note if that VM is unfiltered). `sbx list` shows `net-filt` or
+`net-open`.
+
 ## Configuration
 
 `sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the
-image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`
-at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
+image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`,
+`ALLOW_PORTS`, `BLOCKED_NETWORKS` at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
 environment variables. `CLAUDE_SANDBOX_VERBOSE=1` prints the boot time.
 
 Image user (name, uid, gid) and timezone are taken from the build host.
@@ -80,11 +98,16 @@ Image user (name, uid, gid) and timezone are taken from the build host.
   the image invalidates existing overlays.
 - **Init**: `rootfs/sandbox-init` replaces systemd: mounts, network setup,
   then `exec sshd`.
-- **Network**: two NICs. Internet goes through `passt` (rootless) with
-  `--no-map-gw`, so the gateway does not lead to the host; only DNS to
-  10.0.2.3 is forwarded to the host's resolver. ssh comes in over a second,
-  `restrict=on` qemu user-mode NIC that the guest cannot send anything out
-  on.
+- **Network**: two NICs. Outbound traffic goes through `passt`. Filtered,
+  passt runs inside a private network namespace created rootless by `pasta`,
+  where an nftables ruleset (`nft.rules` in the state dir) allows DNS and
+  `ALLOW_PORTS` and rejects the host's addresses, `BLOCKED_NETWORKS` and
+  everything else. Both run with `--no-map-gw` and pasta forwards no ports,
+  so the gateway never leads to the host; only DNS to 10.0.2.3 is forwarded
+  to the host's resolver. With `--share-network` passt runs directly, gateway
+  mapped to the host. ssh comes in over a second, `restrict=on` qemu
+  user-mode NIC that the guest cannot send anything out on. pasta/passt
+  output goes to `net.log` in the state dir.
 - **Shares** (virtio-9p): the sandbox root and `~/.claude` at their host
   paths (read-write); a read-only per-instance state dir. `~/.claude.json`
   is a single file, so it is **copied in at boot**; changes to it inside the
@@ -115,6 +138,7 @@ The VM can read and write the project directory and `~/.claude` (including
 your credentials), and it has outbound network access. It is isolation for
 the rest of your host, not for those.
 
-Network-wise the VM reaches other machines but not services bound to the
-host's loopback (only the DNS resolver is forwarded). Services listening on
-the host's LAN address are still reachable, as they are from the network.
+Network-wise (without `--share-network`) the VM reaches the host only for
+DNS, and other machines only on `ALLOW_PORTS`. A port is not a protocol:
+anything listening on an allowed port is reachable, and traffic can be
+tunnelled through it. DNS queries go out unfiltered.
