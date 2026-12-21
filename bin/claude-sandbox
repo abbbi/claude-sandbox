@@ -3,7 +3,7 @@
 #
 #   claude-sandbox [shell] [dir]    start VM if needed, login shell in it (cwd = dir or $PWD)
 #   claude-sandbox run     [dir]    same, but run claude directly
-#   claude-sandbox enter   [dir]    same, dont check for markers
+#   claude-sandbox enter            same, dont check for markers
 #   claude-sandbox exec    [dir] -- cmd...
 #   claude-sandbox stop    [dir]    stop the VM (kills attached sessions)
 #   claude-sandbox list             running instances
@@ -180,7 +180,9 @@ esac
 
 case $cmd in
     root) find_root "${1:-$PWD}" || die "${1:-$PWD} is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')" ;;
-    run)   resolve "${1:-}" "n"; session "$ROOT" "$CWD" "exec $CLAUDE_CMD" ;;
+    # login shell, like `shell`: ssh's plain `bash -c` skips /etc/profile and
+    # ~/.profile (no LANG, no ~/.local/bin where claude's native install lives)
+    run)   resolve "${1:-}" "n"; session "$ROOT" "$CWD" "exec bash -lc $(printf %q "exec $CLAUDE_CMD")" ;;
     enter) resolve "${1:-}" "y"; session "$ROOT" "$CWD" "exec bash -l" ;;
     shell) resolve "${1:-}" "n"; session "$ROOT" "$CWD" 'exec bash -l' ;;
     exec)

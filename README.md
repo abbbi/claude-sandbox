@@ -1,8 +1,8 @@
 # claude-sandbox
 
 One fast Debian microVM per project directory. `cd` into a sandbox directory
-and you land in a shell inside a qemu VM (~200 ms) that has the directory
-mounted at the same path, plus your `~/.claude`. Run `claude` there.
+and execute a shell inside a qemu microVM (bootup ~200 ms) that has the
+directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 
 ## Setup
 
@@ -24,6 +24,8 @@ or it contains a `.claude-sandbox` file.
 cd claude_project1           # boots/attaches the VM, opens a shell in it
 claude                       # inside the VM
 exit                         # back on the host, still in claude_project1
+sbx run                      # on the host, in a sandbox: start claude in the VM directly
+sbx enter                    # on the host, any folder: shell in a VM, no marker needed
 ```
 
 Moving around inside a sandbox does not re-trigger the hook; entering it from
@@ -31,13 +33,15 @@ outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
 
 `bin/claude-sandbox` (alias `sbx` once the hook is sourced):
 
-| command                    | does                                         |
-|----------------------------|----------------------------------------------|
-| `sbx [shell] [dir]`        | shell in the VM (starts it if needed)        |
-| `sbx run [dir]`            | run `CLAUDE_CMD` in the VM                   |
-| `sbx exec [dir] -- cmd...` | run a command in the VM                      |
-| `sbx list`                 | running VMs                                  |
-| `sbx stop [dir]`           | stop a VM (ends its sessions)                |
+| command                    | does                                                       |
+|----------------------------|------------------------------------------------------------|
+| `sbx [shell] [dir]`        | login shell in the VM (starts it if needed; cwd = dir or `$PWD`) |
+| `sbx run [dir]`            | same, but run `CLAUDE_CMD` directly                        |
+| `sbx enter`                | same as `shell`, without checking for a sandbox marker     |
+| `sbx exec [dir] -- cmd...` | run a command in the VM                                    |
+| `sbx stop [dir]`           | stop the VM (kills attached sessions)                      |
+| `sbx list`                 | running instances                                          |
+| `sbx root [dir]`           | print the sandbox root containing dir (exit 1 if none)     |
 
 ## Configuration
 
