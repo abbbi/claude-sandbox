@@ -1,0 +1,90 @@
+# claude-sandbox
+
+One fast Debian microVM per project directory. `cd` into a sandbox directory
+and you land in a shell inside a qemu VM (~200 ms) that has the directory
+mounted at the same path, plus your `~/.claude`. Run `claude` there.
+
+## Setup
+
+```sh
+./build-kernel.sh      # minimal 6.18 LTS kernel  -> out/vmlinux       (~90 s)
+./build-rootfs.sh      # Debian + Claude Code     -> out/rootfs.ext4   (~20 s, rootless)
+echo 'source /home/abi/sandbox/shell/claude-sandbox.bash' >> ~/.bashrc
+```
+
+Requirements: `qemu-system-x86_64`, `mmdebstrap`, e2fsprogs, `socat`, kernel
+build tools, read/write access to `/dev/kvm`.
+
+## Usage
+
+A directory is a sandbox if its name matches `PATTERN` (default `claude_*`)
+or it contains a `.claude-sandbox` file.
+
+```sh
+cd claude_project1           # boots/attaches the VM, opens a shell in it
+claude                       # inside the VM
+exit                         # back on the host, still in claude_project1
+```
+
+Moving around inside a sandbox does not re-trigger the hook; entering it from
+outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
+
+`bin/claude-sandbox` (alias `sbx` once the hook is sourced):
+
+| command                    | does                                         |
+|----------------------------|----------------------------------------------|
+| `sbx [shell] [dir]`        | shell in the VM (starts it if needed)        |
+| `sbx run [dir]`            | run `CLAUDE_CMD` in the VM                   |
+| `sbx exec [dir] -- cmd...` | run a command in the VM                      |
+| `sbx list`                 | running VMs                                  |
+| `sbx stop [dir]`           | stop a VM (ends its sessions)                |
+
+## Configuration
+
+`sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the
+image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`
+at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
+environment variables. `CLAUDE_SANDBOX_VERBOSE=1` prints the boot time.
+
+Image user (name, uid, gid) and timezone are taken from the build host.
+
+## How it works
+
+- **Kernel**: `allnoconfig` + `kernel/sandbox.config`, everything built in,
+  no PCI/ACPI/RTC/modules. Booted as uncompressed `vmlinux` via PVH on
+  `qemu -M microvm`.
+- **Rootfs**: `mmdebstrap` (unshare mode, no root) writes an ext4 image;
+  Claude Code comes from Anthropic's apt repo. The disk is attached with
+  `snapshot=on`: **changes outside the shared directories are discarded when
+  the VM stops** (packages you need permanently go into `EXTRA_PACKAGES`).
+- **Init**: `rootfs/sandbox-init` replaces systemd: mounts, then `exec sshd`.
+  The kernel configures the network (`ip=`, qemu user-mode networking).
+- **Shares** (virtio-9p): the sandbox root and `~/.claude` at their host
+  paths (read-write); a read-only per-instance state dir. `~/.claude.json`
+  is a single file, so it is **copied in at boot**; changes to it inside the
+  VM are not written back.
+- **Instances**: state lives in `$XDG_RUNTIME_DIR/claude-sandbox/<hash>/`
+  (pid, ssh port, console log). Each `cd` into the same root attaches another
+  ssh session to the same VM; the VM stops when the last session exits
+  (flock-based refcount). The ssh port is picked by qemu (`hostfwd` port 0).
+- **SSH**: per-install client and host keys in `out/ssh/`. The launcher waits
+  for sshd's "Server listening" on the serial console before connecting:
+  connecting earlier costs a 1 s TCP retransmit.
+
+## Boot timing
+
+| step                                  | time     |
+|---------------------------------------|----------|
+| `cd` → VM ready (sshd listening)      | ~200 ms  |
+| guest kernel → init                   | ~60 ms   |
+| further ssh session                   | ~90 ms   |
+
+`boot-test.sh [dir] [runs]` boots the image standalone and reports timings.
+For kernel debugging: `CLAUDE_SANDBOX_APPEND="loglevel=7 printk.time=1"`,
+then read the instance's `console.log`.
+
+## Security notes
+
+The VM can read and write the project directory and `~/.claude` (including
+your credentials), and it has outbound network access. It is isolation for
+the rest of your host, not for those.

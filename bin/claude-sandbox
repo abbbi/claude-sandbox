@@ -1,0 +1,182 @@
+#!/bin/bash
+# claude-sandbox: one fast Debian microVM per project directory.
+#
+#   claude-sandbox [shell] [dir]    start VM if needed, login shell in it (cwd = dir or $PWD)
+#   claude-sandbox run     [dir]    same, but run claude directly
+#   claude-sandbox exec    [dir] -- cmd...
+#   claude-sandbox stop    [dir]    stop the VM (kills attached sessions)
+#   claude-sandbox list             running instances
+#   claude-sandbox root    [dir]    print the sandbox root containing dir (exit 1 if none)
+#
+# A directory is a sandbox root if it contains a ".claude-sandbox" file or its
+# name matches PATTERN (default "claude_*"). Settings: sandbox.conf next to
+# bin/, or CLAUDE_SANDBOX_<NAME> environment variables.
+# Every terminal that enters the same root attaches to the same VM; the VM is
+# stopped when its last session ends.
+set -euo pipefail
+
+SBX_HOME=${CLAUDE_SANDBOX_HOME:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
+IMG_DIR=${CLAUDE_SANDBOX_IMAGES:-$SBX_HOME/out}
+[ ! -f "$SBX_HOME/sandbox.conf" ] || . "$SBX_HOME/sandbox.conf"
+RUNTIME=${XDG_RUNTIME_DIR:-/tmp/claude-sandbox-$(id -u)}/claude-sandbox
+PATTERN=${CLAUDE_SANDBOX_PATTERN:-${PATTERN:-claude_*}}
+MEM=${CLAUDE_SANDBOX_MEM:-${MEM:-4G}}
+CPUS=${CLAUDE_SANDBOX_CPUS:-${CPUS:-4}}
+CLAUDE_CMD=${CLAUDE_SANDBOX_CLAUDE_CMD:-${CLAUDE_CMD:-claude}}
+CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
+
+die() { echo "claude-sandbox: $*" >&2; exit 1; }
+ms() { date +%s%3N; }
+
+find_root() {
+    local d
+    d=$(cd "${1:-$PWD}" 2>/dev/null && pwd -P) || return 1
+    while [ "$d" != / ]; do
+        # shellcheck disable=SC2053
+        if [ -e "$d/.claude-sandbox" ] || [[ ${d##*/} == $PATTERN ]]; then
+            echo "$d"; return 0
+        fi
+        d=${d%/*}; [ -n "$d" ] || d=/
+    done
+    return 1
+}
+
+inst_dir() { echo "$RUNTIME/$(printf %s "$1" | sha256sum | cut -c1-12)"; }
+
+running() {   # running <statedir>
+    local pid
+    pid=$(cat "$1/qemu.pid" 2>/dev/null) || return 1
+    kill -0 "$pid" 2>/dev/null && grep -qa qemu-system "/proc/$pid/cmdline" 2>/dev/null
+}
+
+ssh_opts() {  # ssh_opts <statedir>
+    SSH=(ssh -q -p "$(cat "$1/port")" -i "$IMG_DIR/ssh/id_ed25519" -o IdentitiesOnly=yes
+         -o BatchMode=yes -o UserKnownHostsFile="$IMG_DIR/ssh/known_hosts" -o HostKeyAlias=sandbox
+         -o LogLevel=ERROR -o ServerAliveInterval=15 -o SendEnv=COLORTERM "$(id -un)@127.0.0.1")
+}
+
+stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
+    local st=$1 pid
+    if pid=$(cat "$st/qemu.pid" 2>/dev/null) && running "$st"; then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json"
+}
+
+boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
+    local root=$1 st=$2 t0 name port
+    t0=$(ms)
+    [ -f "$IMG_DIR/vmlinux" ] && [ -f "$IMG_DIR/rootfs.ext4" ] || die "no image in $IMG_DIR (run build-kernel.sh / build-rootfs.sh)"
+    [ -r /dev/kvm ] || die "/dev/kvm not accessible"
+    stop_vm "$st"
+    name=$(basename "$root" | tr -c 'A-Za-z0-9-\n' '-' | cut -c1-63)
+    {
+        printf 'SBX_NAME=%q\n' "$name"
+        printf 'SBX_WORK=%q\n' "$root"
+        [ -d "$CLAUDE_DIR" ] && printf 'SBX_CLAUDE_DIR=%q\n' "$CLAUDE_DIR"
+    } > "$st/env"
+    if [ -f "$HOME/.claude.json" ]; then
+        install -m 600 "$HOME/.claude.json" "$st/claude.json"
+    fi
+    : > "$st/console.log"
+    echo "$root" > "$st/root"
+
+    # qemu's option parser splits on ',': a literal ',' in a path is written ',,'
+    local shares=(-fsdev "local,id=work,path=${root//,/,,},security_model=none"
+                  -device virtio-9p-device,fsdev=work,mount_tag=work
+                  -fsdev "local,id=sbx,path=${st//,/,,},security_model=none,readonly=on"
+                  -device virtio-9p-device,fsdev=sbx,mount_tag=sbx)
+    [ -d "$CLAUDE_DIR" ] && shares+=(-fsdev "local,id=claude,path=${CLAUDE_DIR//,/,,},security_model=none"
+                                     -device virtio-9p-device,fsdev=claude,mount_tag=claude)
+
+    qemu-system-x86_64 \
+        -name "claude-sandbox:$name" \
+        -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
+        -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
+        -nodefaults -no-user-config -display none \
+        -serial "file:$st/console.log" \
+        -monitor "unix:$st/mon.sock,server=on,wait=off" \
+        -daemonize -pidfile "$st/qemu.pid" \
+        -kernel "$IMG_DIR/vmlinux" \
+        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off random.trust_cpu=on tsc=reliable ${CLAUDE_SANDBOX_APPEND:-}" \
+        -drive "id=root,file=$IMG_DIR/rootfs.ext4,format=raw,if=none,snapshot=on" \
+        -device virtio-blk-device,drive=root \
+        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:0-:22 -device virtio-net-device,netdev=n0 \
+        "${shares[@]}" \
+        || die "qemu failed to start"
+
+    # slirp picked a free host port for ssh: ask the monitor which one
+    port=$(echo 'info usernet' | socat -t1 - "UNIX-CONNECT:$st/mon.sock" | tr -d '\r' \
+           | awk '/HOST_FORWARD/ && $6 == 22 {print $4; exit}')
+    [ -n "$port" ] || { stop_vm "$st"; die "could not determine ssh port"; }
+    echo "$port" > "$st/port"
+
+    # sshd announces itself on the serial console; connecting before that
+    # makes slirp's SYN to the guest get lost (-> 1s TCP retransmit)
+    local deadline=$(( $(ms) + BOOT_TIMEOUT * 1000 ))
+    until grep -qa 'Server listening' "$st/console.log"; do
+        running "$st" || die "VM died during boot, see $st/console.log"
+        [ "$(ms)" -lt "$deadline" ] || { stop_vm "$st"; die "boot timeout, see $st/console.log"; }
+        sleep 0.003
+    done
+    [ -z "${CLAUDE_SANDBOX_VERBOSE:-}" ] || echo "claude-sandbox: $name booted in $(( $(ms) - t0 )) ms" >&2
+}
+
+# Attach a session: ensure the VM runs, hold a shared session lock while
+# connected, stop the VM when we were the last session.
+session() {   # session <root> <cwd> <remote command>
+    local root=$1 cwd=$2 cmd=$3 st rc=0
+    st=$(inst_dir "$root")
+    mkdir -p "$st"; chmod 700 "$RUNTIME" "$st"
+    exec {startfd}>"$st/start.lock" {sessfd}>"$st/session.lock"
+    flock "$startfd"
+    running "$st" || boot_vm "$root" "$st"
+    flock -s "$sessfd"           # taken before releasing start.lock: no stop race
+    flock -u "$startfd"
+
+    ssh_opts "$st"
+    local tty=-T; [ -t 0 ] && [ -t 1 ] && tty=-t
+    "${SSH[@]}" "$tty" "cd $(printf %q "$cwd") 2>/dev/null || cd $(printf %q "$root"); $cmd" {startfd}>&- {sessfd}>&- || rc=$?
+
+    flock "$startfd"
+    if flock -n -x "$sessfd"; then stop_vm "$st"; fi   # nobody else attached
+    flock -u "$startfd"
+    return "$rc"
+}
+
+resolve() {   # sets ROOT and CWD from an optional dir argument
+    local d=${1:-$PWD}
+    ROOT=$(find_root "$d") || die "$d is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')"
+    CWD=$(cd "$d" && pwd -P)
+}
+
+cmd=${1:-shell}
+case $cmd in
+    run|shell|exec|stop|list|root) shift || true ;;
+    -h|--help|help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) cmd=shell ;;
+esac
+
+case $cmd in
+    root) find_root "${1:-$PWD}" ;;
+    run)   resolve "${1:-}"; session "$ROOT" "$CWD" "exec $CLAUDE_CMD" ;;
+    shell) resolve "${1:-}"; session "$ROOT" "$CWD" 'exec bash -l' ;;
+    exec)
+        dir=
+        if [ "${1:-}" != -- ] && [ $# -gt 0 ]; then dir=$1; shift; fi
+        [ "${1:-}" = -- ] && shift
+        [ $# -gt 0 ] || die "usage: claude-sandbox exec [dir] -- cmd..."
+        resolve "$dir"; session "$ROOT" "$CWD" "$(printf '%q ' "$@")" ;;
+    stop)
+        resolve "${1:-}"; st=$(inst_dir "$ROOT")
+        [ -d "$st" ] || exit 0
+        exec {startfd}>"$st/start.lock"; flock "$startfd"; stop_vm "$st" ;;
+    list)
+        for st in "$RUNTIME"/*/; do
+            [ -f "$st/root" ] && running "$st" || continue
+            printf '%-8s port %-6s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" "$(cat "$st/root")"
+        done ;;
+esac
