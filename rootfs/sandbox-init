@@ -24,6 +24,8 @@ if p9 sbx /run/sandbox && [ -f /run/sandbox/env ]; then
     . /run/sandbox/env
 fi
 echo "$SBX_NAME" > /proc/sys/kernel/hostname
+echo "$SBX_NAME" > /etc/hostname
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost ip6-loopback\n' "$SBX_NAME" > /etc/hosts
 
 user=$(cat /etc/sandbox-user)              # written by customize.sh at build time
 home=$(getent passwd "$user" | cut -d: -f6)
