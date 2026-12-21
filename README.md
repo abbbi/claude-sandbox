@@ -12,7 +12,7 @@ directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 echo 'source shell/claude-sandbox.bash' >> ~/.bashrc
 ```
 
-Requirements: `qemu-system-x86_64`, `mmdebstrap`, e2fsprogs, `socat`, kernel
+Requirements: `qemu-system-x86_64` (≥ 7.2), `passt`, `mmdebstrap`, e2fsprogs, `socat`, kernel
 build tools, read/write access to `/dev/kvm`.
 
 ## Usage
@@ -78,8 +78,13 @@ Image user (name, uid, gid) and timezone are taken from the build host.
   with `CLAUDE_SANDBOX_PERSIST_DIR`). Before such a VM is stopped the guest
   is told to `sync`. Delete the overlay to reset. Rebuilding
   the image invalidates existing overlays.
-- **Init**: `rootfs/sandbox-init` replaces systemd: mounts, then `exec sshd`.
-  The kernel configures the network (`ip=`, qemu user-mode networking).
+- **Init**: `rootfs/sandbox-init` replaces systemd: mounts, network setup,
+  then `exec sshd`.
+- **Network**: two NICs. Internet goes through `passt` (rootless) with
+  `--no-map-gw`, so the gateway does not lead to the host; only DNS to
+  10.0.2.3 is forwarded to the host's resolver. ssh comes in over a second,
+  `restrict=on` qemu user-mode NIC that the guest cannot send anything out
+  on.
 - **Shares** (virtio-9p): the sandbox root and `~/.claude` at their host
   paths (read-write); a read-only per-instance state dir. `~/.claude.json`
   is a single file, so it is **copied in at boot**; changes to it inside the
@@ -109,3 +114,7 @@ then read the instance's `console.log`.
 The VM can read and write the project directory and `~/.claude` (including
 your credentials), and it has outbound network access. It is isolation for
 the rest of your host, not for those.
+
+Network-wise the VM reaches other machines but not services bound to the
+host's loopback (only the DNS resolver is forwarded). Services listening on
+the host's LAN address are still reachable, as they are from the network.

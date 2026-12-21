@@ -121,7 +121,12 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
         for _ in $(seq "$tries"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
         kill -9 "$pid" 2>/dev/null || true
     fi
-    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
+    # passt exits by itself once qemu is gone (--one-off); this covers a
+    # failed start
+    if pid=$(cat "$st/passt.pid" 2>/dev/null) && grep -qa passt "/proc/$pid/cmdline" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$st/qemu.pid" "$st/passt.pid" "$st/passt.sock" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
 }
 
 boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
@@ -129,6 +134,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     t0=$(ms)
     [ -f "$IMG_DIR/vmlinux" ] && [ -f "$IMG_DIR/rootfs.ext4" ] || die "no image in $IMG_DIR (run build-kernel.sh / build-rootfs.sh)"
     [ -r /dev/kvm ] || die "/dev/kvm not accessible"
+    command -v passt >/dev/null || die "passt not found (package passt)"
     stop_vm "$st"
     name=$(basename "$root" | tr -c 'A-Za-z0-9-\n' '-' | cut -c1-63)
     {
@@ -156,6 +162,16 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     [ -d "$CLAUDE_DIR" ] && shares+=(-fsdev "local,id=claude,path=${CLAUDE_DIR//,/,,},security_model=none"
                                      -device virtio-9p-device,fsdev=claude,mount_tag=claude)
 
+    # Networking, two NICs (the guest tells them apart by MAC, see sandbox-init):
+    # - internet via passt: --no-map-gw keeps the gateway from leading to the
+    #   host's loopback; only DNS to 10.0.2.3 is forwarded to the host's
+    #   resolver. Other machines stay reachable. No inbound ports.
+    # - ssh via slirp with restrict=on: the guest cannot send anything out on
+    #   it, only the hostfwd comes in (port 0: slirp picks a free one).
+    passt -q -4 --one-off --no-map-gw -a 10.0.2.15 -n 24 -g 10.0.2.2 --dns-forward 10.0.2.3 \
+          --socket "$st/passt.sock" -P "$st/passt.pid" >/dev/null \
+        || { stop_vm "$st"; die "passt failed to start"; }
+
     qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
         -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
@@ -165,12 +181,15 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -monitor "unix:$st/mon.sock,server=on,wait=off" \
         -daemonize -pidfile "$st/qemu.pid" \
         -kernel "$IMG_DIR/vmlinux" \
-        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off random.trust_cpu=on tsc=reliable ${CLAUDE_SANDBOX_APPEND:-}" \
+        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init random.trust_cpu=on tsc=reliable ${CLAUDE_SANDBOX_APPEND:-}" \
         -drive "$drive" \
         -device virtio-blk-device,drive=root \
-        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:0-:22 -device virtio-net-device,netdev=n0 \
+        -netdev "stream,id=wan,server=off,addr.type=unix,addr.path=${st//,/,,}/passt.sock" \
+        -device virtio-net-device,netdev=wan,mac=52:54:00:00:02:0f \
+        -netdev user,id=ssh,restrict=on,ipv6=off,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:0-10.0.3.15:22 \
+        -device virtio-net-device,netdev=ssh,mac=52:54:00:00:03:0f \
         "${shares[@]}" \
-        || die "qemu failed to start"
+        || { stop_vm "$st"; die "qemu failed to start"; }
 
     # slirp picked a free host port for ssh: ask the monitor which one
     port=$(echo 'info usernet' | socat -t1 - "UNIX-CONNECT:$st/mon.sock" | tr -d '\r' \

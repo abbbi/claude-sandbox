@@ -23,10 +23,10 @@ boot() {
         -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
         ${BIOS:+-bios "$BIOS"} -nodefaults -no-user-config -nographic -serial "file:$log" \
         -kernel "$out/vmlinux" \
-        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off random.trust_cpu=on tsc=reliable sandbox.work=$work sandbox.name=$(basename "$work")" \
+        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init random.trust_cpu=on tsc=reliable sandbox.work=$work sandbox.name=$(basename "$work")" \
         -drive id=root,file="$out/rootfs.ext4",format=raw,if=none,snapshot=on \
         -device virtio-blk-device,drive=root \
-        -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22 -device virtio-net-device,netdev=n0 \
+        -netdev user,id=ssh,restrict=on,ipv6=off,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:$port-10.0.3.15:22 -device virtio-net-device,netdev=ssh,mac=52:54:00:00:03:0f \
         -fsdev local,id=work,path="$work",security_model=none -device virtio-9p-device,fsdev=work,mount_tag=work \
         -device virtio-rng-device &
     qpid=$!
