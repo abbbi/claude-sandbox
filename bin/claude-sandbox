@@ -273,14 +273,14 @@ case $cmd in
                 "$([ -e "$st/persist" ] && echo persist || echo -)" "$(cat "$st/root")"
         done ;;
     list-persistent)
-        # size on disk, last use (overlay mtime), state, root
+        # size on disk, last use (overlay mtime), state, root, overlay file
         for d in "$PERSIST_DIR"/*/; do
             [ -f "$d/rootfs.qcow2" ] && [ -f "$d/root" ] || continue
             root=$(cat "$d/root"); st=$(inst_dir "$root")
             if [ ! -d "$root" ]; then state=gone
             elif [ -e "$st/persist" ] && running "$st"; then state=running
             else state=-; fi
-            printf '%6s  %s  %-7s  %s\n' "$(du -h "$d/rootfs.qcow2" | cut -f1)" \
-                "$(date -r "$d/rootfs.qcow2" '+%Y-%m-%d %H:%M')" "$state" "$root"
+            printf '%6s  %s  %-7s  %s  %s\n' "$(du -h "$d/rootfs.qcow2" | cut -f1)" \
+                "$(date -r "$d/rootfs.qcow2" '+%Y-%m-%d %H:%M')" "$state" "$root" "[${d%/}/rootfs.qcow2]"
         done ;;
 esac

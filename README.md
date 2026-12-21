@@ -41,7 +41,7 @@ outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
 | `sbx exec [dir] -- cmd...` | run a command in the VM                                    |
 | `sbx stop [dir]`           | stop the VM (kills attached sessions)                      |
 | `sbx list`                 | running instances                                          |
-| `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists) |
+| `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists), overlay file path |
 | `sbx root [dir]`           | print the sandbox root containing dir (exit 1 if none)     |
 
 Add `--persist` to `shell`, `run`, `enter` or `exec` to keep rootfs changes
