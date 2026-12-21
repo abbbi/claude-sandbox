@@ -51,6 +51,9 @@ throwaway VM instead (the overlay is kept). Without either flag a session
 attaches to whatever VM is running; an explicit flag that does not match the
 running VM is refused until it is stopped.
 
+Add `--share-env` to `run` or `enter` to pass your exported host environment
+into that session (for example API keys or proxy settings).
+
 ## Configuration
 
 `sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the

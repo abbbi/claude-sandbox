@@ -16,6 +16,10 @@
 #   overlay it is used automatically; --no-persist boots a throwaway VM
 #   instead. Delete the overlay to reset.
 #
+#   --share-env (run, enter): pass the host's exported environment into the
+#   session, except host-specific variables (HOME, PATH, SSH_*, XDG_RUNTIME_DIR,
+#   LD_*, ...). The guest's login scripts run afterwards and win (e.g. LANG).
+#
 # A directory is a sandbox root if it contains a ".claude-sandbox" file or its
 # name matches PATTERN (default "claude_*"). Settings: sandbox.conf next to
 # bin/, or CLAUDE_SANDBOX_<NAME> environment variables.
@@ -35,6 +39,7 @@ CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
 PERSIST_DIR=${CLAUDE_SANDBOX_PERSIST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox}
 PERSIST=${CLAUDE_SANDBOX_PERSIST:-auto}   # 1, 0, or auto: 1 if the root already has an overlay
+SHARE_ENV=0
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
 ms() { date +%s%3N; }
@@ -116,7 +121,7 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
         for _ in $(seq "$tries"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
         kill -9 "$pid" 2>/dev/null || true
     fi
-    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist"
+    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
 }
 
 boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
@@ -185,6 +190,23 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     [ -z "${CLAUDE_SANDBOX_VERBOSE:-}" ] || echo "claude-sandbox: $name booted in $(( $(ms) - t0 )) ms" >&2
 }
 
+# The host's exported variables as `export NAME=value` lines, minus those
+# that describe the host session or would break the guest.
+host_env() {
+    local kv name
+    while IFS= read -r -d '' kv; do
+        name=${kv%%=*}
+        [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        case $name in
+            HOME|USER|LOGNAME|SHELL|PATH|PWD|OLDPWD|SHLVL|_|TERM|MAIL|HOSTNAME|TMPDIR) continue ;;
+            SSH_*|LD_*|XDG_RUNTIME_DIR|XDG_SESSION_*|XDG_SEAT*|XDG_VTNR) continue ;;
+            DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|GPG_AGENT_INFO) continue ;;
+            BASH_FUNC_*|CLAUDE_SANDBOX_*) continue ;;
+        esac
+        printf 'export %s=%q\n' "$name" "${kv#*=}"
+    done < <(env -0)
+}
+
 # Attach a session: ensure the VM runs, hold a shared session lock while
 # connected, stop the VM when we were the last session.
 session() {   # session <root> <cwd> <remote command>
@@ -209,9 +231,19 @@ session() {   # session <root> <cwd> <remote command>
     flock -s "$sessfd"           # taken before releasing start.lock: no stop race
     flock -u "$startfd"
 
+    # --share-env: a per-session file in the state dir, which the guest sees
+    # read-only at /run/sandbox (values stay out of ssh's command line)
+    local envfile= pre=
+    if [ "$SHARE_ENV" = 1 ]; then
+        envfile=$st/hostenv.$$
+        (umask 077; host_env > "$envfile")
+        pre=". /run/sandbox/hostenv.$$; "
+    fi
+
     ssh_opts "$st"
     local tty=-T; [ -t 0 ] && [ -t 1 ] && tty=-t
-    "${SSH[@]}" "$tty" "cd $(printf %q "$cwd") 2>/dev/null || cd $(printf %q "$root"); $cmd" {startfd}>&- {sessfd}>&- || rc=$?
+    "${SSH[@]}" "$tty" "${pre}cd $(printf %q "$cwd") 2>/dev/null || cd $(printf %q "$root"); $cmd" {startfd}>&- {sessfd}>&- || rc=$?
+    [ -z "$envfile" ] || rm -f "$envfile"
     [ "$rc" -ne 255 ] || echo "claude-sandbox: ssh into the VM failed (rc 255), see $st/console.log" >&2
 
     flock "$startfd"
@@ -235,7 +267,11 @@ resolve() {   # sets ROOT and CWD from an optional dir argument
 args=() seen_dd=
 for a in "$@"; do
     if [ -z "$seen_dd" ]; then
-        case $a in --persist) PERSIST=1; continue ;; --no-persist) PERSIST=0; continue ;; esac
+        case $a in
+            --persist) PERSIST=1; continue ;;
+            --no-persist) PERSIST=0; continue ;;
+            --share-env) SHARE_ENV=1; continue ;;
+        esac
     fi
     [ "$a" != -- ] || seen_dd=1
     args+=("$a")
@@ -245,9 +281,11 @@ set -- ${args[@]+"${args[@]}"}
 cmd=${1:-shell}
 case $cmd in
     run|enter|shell|exec|stop|list|list-persistent|root) shift || true ;;
-    -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help|help) sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit 0 ;;
     *) cmd=shell ;;
 esac
+
+[ "$SHARE_ENV" = 0 ] || case $cmd in run|enter) ;; *) die "--share-env works only with run and enter" ;; esac
 
 case $cmd in
     root) find_root "${1:-$PWD}" || die "${1:-$PWD} is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')" ;;
