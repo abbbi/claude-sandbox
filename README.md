@@ -7,13 +7,13 @@ directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 ## Setup
 
 ```sh
-./build-kernel.sh      # minimal 6.18 LTS kernel  -> out/vmlinux       (~90 s)
+./build-kernel.sh      # newest 6.18 LTS kernel   -> out/vmlinux       (~90 s)
 ./build-rootfs.sh      # Debian + Claude Code     -> out/rootfs.ext4   (~20 s, rootless)
 echo "source $(pwd)/shell/claude-sandbox.bash" >> ~/.bashrc
 ```
 
 Requirements: `qemu-system-x86_64` (≥ 7.2), `passt` (passt and pasta), `nftables`, `iproute2`, `mmdebstrap`, e2fsprogs, `socat`, kernel
-build tools, read/write access to `/dev/kvm`.
+build tools (`gcc make flex bison bc perl binutils libelf-dev curl xz-utils`), read/write access to `/dev/kvm`.
 
 ## Usage
 
