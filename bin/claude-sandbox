@@ -1,8 +1,9 @@
 #!/bin/bash
-# claude-sandbox: one fast Debian microVM per project directory.
+# claude-sandbox: one fast Debian microVM per project directory
 #
 #   claude-sandbox [shell] [dir]    start VM if needed, login shell in it (cwd = dir or $PWD)
 #   claude-sandbox run     [dir]    same, but run claude directly
+#   claude-sandbox enter   [dir]    same, dont check for markers
 #   claude-sandbox exec    [dir] -- cmd...
 #   claude-sandbox stop    [dir]    stop the VM (kills attached sessions)
 #   claude-sandbox list             running instances
@@ -151,6 +152,7 @@ session() {   # session <root> <cwd> <remote command>
     ssh_opts "$st"
     local tty=-T; [ -t 0 ] && [ -t 1 ] && tty=-t
     "${SSH[@]}" "$tty" "cd $(printf %q "$cwd") 2>/dev/null || cd $(printf %q "$root"); $cmd" {startfd}>&- {sessfd}>&- || rc=$?
+    [ "$rc" -ne 255 ] || echo "claude-sandbox: ssh into the VM failed (rc 255), see $st/console.log" >&2
 
     flock "$startfd"
     if flock -n -x "$sessfd"; then stop_vm "$st"; fi   # nobody else attached
@@ -160,21 +162,27 @@ session() {   # session <root> <cwd> <remote command>
 
 resolve() {   # sets ROOT and CWD from an optional dir argument
     local d=${1:-$PWD}
-    ROOT=$(find_root "$d") || die "$d is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')"
-    CWD=$(cd "$d" && pwd -P)
+    local skip=${2:-n}
+    CWD=$(cd "$d" && pwd -P) || die "$d: no such directory"
+    if [ "$skip" = y ]; then
+        ROOT=$(find_root "$d") || ROOT=$CWD   # no marker: the directory itself is the root
+    else
+        ROOT=$(find_root "$d") || die "$d is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')"
+    fi
 }
 
 cmd=${1:-shell}
 case $cmd in
-    run|shell|exec|stop|list|root) shift || true ;;
+    run|enter|shell|exec|stop|list|root) shift || true ;;
     -h|--help|help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) cmd=shell ;;
 esac
 
 case $cmd in
-    root) find_root "${1:-$PWD}" ;;
-    run)   resolve "${1:-}"; session "$ROOT" "$CWD" "exec $CLAUDE_CMD" ;;
-    shell) resolve "${1:-}"; session "$ROOT" "$CWD" 'exec bash -l' ;;
+    root) find_root "${1:-$PWD}" || die "${1:-$PWD} is not inside a sandbox (no .claude-sandbox marker, name not matching '$PATTERN')" ;;
+    run)   resolve "${1:-}" "n"; session "$ROOT" "$CWD" "exec $CLAUDE_CMD" ;;
+    enter) resolve "${1:-}" "y"; session "$ROOT" "$CWD" "exec bash -l" ;;
+    shell) resolve "${1:-}" "n"; session "$ROOT" "$CWD" 'exec bash -l' ;;
     exec)
         dir=
         if [ "${1:-}" != -- ] && [ $# -gt 0 ]; then dir=$1; shift; fi

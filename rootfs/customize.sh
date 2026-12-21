@@ -26,9 +26,12 @@ UseDNS no
 PrintMotd no
 PrintLastLog no
 AcceptEnv COLORTERM
+AuthorizedKeysFile /etc/ssh/authorized_keys/%u .ssh/authorized_keys
 EOF
-install -d -m 700 -o "$uid" -g "$gid" "$root/home/$user/.ssh"
-install -m 600 -o "$uid" -g "$gid" "$root/tmp/authorized_keys" "$root/home/$user/.ssh/authorized_keys"
+# key lives outside $HOME: a sandbox root at or above the home dir is
+# mounted over it and would hide ~/.ssh
+install -d -m 755 "$root/etc/ssh/authorized_keys"
+install -m 644 "$root/tmp/authorized_keys" "$root/etc/ssh/authorized_keys/$user"
 rm -f "$root/tmp/authorized_keys"
 
 # static network/env bits (qemu user-mode networking: dns is 10.0.2.3)
