@@ -29,17 +29,28 @@ BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
 ms() { date +%s%3N; }
 
-find_root() {
-    local d
-    d=$(cd "${1:-$PWD}" 2>/dev/null && pwd -P) || return 1
-    while [ "$d" != / ]; do
+match_root() {   # match_root <absolute path>: nearest ancestor-or-self that is a sandbox root
+    local d=$1
+    while [ -n "$d" ] && [ "$d" != / ]; do
         # shellcheck disable=SC2053
         if [ -e "$d/.claude-sandbox" ] || [[ ${d##*/} == $PATTERN ]]; then
             echo "$d"; return 0
         fi
-        d=${d%/*}; [ -n "$d" ] || d=/
+        d=${d%/*}
     done
     return 1
+}
+
+# Checks the physical path first, then the logical one, so a symlink named
+# claude_* (or a symlinked parent) also marks a sandbox. Always prints the
+# physical root, so every way into a directory reaches the same VM.
+find_root() {
+    local p l r
+    p=$(cd "${1:-$PWD}" 2>/dev/null && pwd -P) || return 1
+    match_root "$p" && return 0
+    l=$(cd "${1:-$PWD}" 2>/dev/null && pwd -L) || return 1
+    r=$(match_root "$l") || return 1
+    (cd "$r" && pwd -P)
 }
 
 inst_dir() { echo "$RUNTIME/$(printf %s "$1" | sha256sum | cut -c1-12)"; }

@@ -15,7 +15,7 @@ __claude_sandbox_bin=$__claude_sandbox_home/bin/claude-sandbox
 __claude_sandbox_pattern=$(PATTERN=; . "$__claude_sandbox_home/sandbox.conf" 2>/dev/null; echo "${PATTERN:-claude_*}")
 
 # same rule as `claude-sandbox root`, in-shell so plain cd stays free
-__claude_sandbox_root() {
+__claude_sandbox_match() {
     local d=$1 pat=${CLAUDE_SANDBOX_PATTERN:-$__claude_sandbox_pattern}
     while [ -n "$d" ] && [ "$d" != / ]; do
         # shellcheck disable=SC2053
@@ -27,16 +27,24 @@ __claude_sandbox_root() {
     return 1
 }
 
+# physical path first, then the logical one (a symlink named claude_* counts
+# too); prints the physical root
+__claude_sandbox_root() {
+    local r
+    __claude_sandbox_match "$(pwd -P)" && return 0
+    r=$(__claude_sandbox_match "$PWD") || return 1
+    (builtin cd "$r" && pwd -P)
+}
+
 cd() {
     builtin cd "$@" || return
     [ -z "${CLAUDE_SANDBOX_DISABLE:-}" ] || return 0
     [ -z "${CLAUDECODE:-}" ] || return 0          # never from inside a claude session
-    local here root
-    here=$(pwd -P)
-    root=$(__claude_sandbox_root "$here") || return 0
+    local root
+    root=$(__claude_sandbox_root) || return 0
     # only when entering from outside this sandbox
     case "$(builtin cd "$OLDPWD" 2>/dev/null && pwd -P)/" in "$root"/*) return 0 ;; esac
-    "$__claude_sandbox_bin" shell "$here"
+    "$__claude_sandbox_bin" shell "$PWD"
     return 0
 }
 
