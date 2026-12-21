@@ -7,7 +7,14 @@
 #   claude-sandbox exec    [dir] -- cmd...
 #   claude-sandbox stop    [dir]    stop the VM (kills attached sessions)
 #   claude-sandbox list             running instances
+#   claude-sandbox list-persistent  roots with a persistent rootfs overlay
 #   claude-sandbox root    [dir]    print the sandbox root containing dir (exit 1 if none)
+#
+#   --persist (anywhere before "--"): keep rootfs changes across VM restarts in
+#   a per-root qcow2 overlay under $XDG_DATA_HOME/claude-sandbox (outside the
+#   shared directory, so the guest cannot reach it). Once a root has an
+#   overlay it is used automatically; --no-persist boots a throwaway VM
+#   instead. Delete the overlay to reset.
 #
 # A directory is a sandbox root if it contains a ".claude-sandbox" file or its
 # name matches PATTERN (default "claude_*"). Settings: sandbox.conf next to
@@ -26,6 +33,8 @@ CPUS=${CLAUDE_SANDBOX_CPUS:-${CPUS:-4}}
 CLAUDE_CMD=${CLAUDE_SANDBOX_CLAUDE_CMD:-${CLAUDE_CMD:-claude}}
 CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
+PERSIST_DIR=${CLAUDE_SANDBOX_PERSIST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox}
+PERSIST=${CLAUDE_SANDBOX_PERSIST:-auto}   # 1, 0, or auto: 1 if the root already has an overlay
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
 ms() { date +%s%3N; }
@@ -54,7 +63,31 @@ find_root() {
     (cd "$r" && pwd -P)
 }
 
-inst_dir() { echo "$RUNTIME/$(printf %s "$1" | sha256sum | cut -c1-12)"; }
+root_id() { printf %s "$1" | sha256sum | cut -c1-12; }
+inst_dir() { echo "$RUNTIME/$(root_id "$1")"; }
+overlay_path() { echo "$PERSIST_DIR/$(root_id "$1")/rootfs.qcow2"; }
+
+# persistent rootfs overlay for <root>: created on first use, backed by the image
+overlay() {   # overlay <root>  -> prints the overlay path
+    local root=$1 d p
+    command -v qemu-img >/dev/null || die "--persist needs qemu-img"
+    mkdir -p "$PERSIST_DIR"
+    p=$(cd "$PERSIST_DIR" && pwd -P)
+    # the overlay must not be reachable through a share the guest can write
+    for s in "$root" "$CLAUDE_DIR"; do
+        s=$(cd "$s" 2>/dev/null && pwd -P) || continue
+        case $p/ in "$s"/*) die "persist dir $p is inside shared $s; set CLAUDE_SANDBOX_PERSIST_DIR" ;; esac
+    done
+    d=$p/$(root_id "$root")
+    mkdir -p "$d"; chmod 700 "$d"
+    echo "$root" > "$d/root"
+    if [ ! -f "$d/rootfs.qcow2" ]; then
+        qemu-img create -q -f qcow2 -F raw -b "$(readlink -f "$IMG_DIR/rootfs.ext4")" "$d/rootfs.qcow2.tmp" >&2 \
+            || die "could not create overlay in $d"
+        mv "$d/rootfs.qcow2.tmp" "$d/rootfs.qcow2"
+    fi
+    echo "$d/rootfs.qcow2"
+}
 
 running() {   # running <statedir>
     local pid
@@ -69,13 +102,21 @@ ssh_opts() {  # ssh_opts <statedir>
 }
 
 stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
-    local st=$1 pid
+    local st=$1 pid tries=100
     if pid=$(cat "$st/qemu.pid" 2>/dev/null) && running "$st"; then
+        if [ -e "$st/persist" ] && [ -s "$st/port" ]; then
+            # the disk outlives the VM: flush the guest page cache first (sync
+            # needs no root), and give qemu time to write out qcow2 metadata
+            ssh_opts "$st"
+            timeout 10 "${SSH[@]}" -T sync </dev/null \
+                || echo "claude-sandbox: guest sync failed, unflushed rootfs writes may be lost" >&2
+            tries=500
+        fi
         kill "$pid" 2>/dev/null || true
-        for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
+        for _ in $(seq "$tries"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
         kill -9 "$pid" 2>/dev/null || true
     fi
-    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json"
+    rm -f "$st/qemu.pid" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist"
 }
 
 boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
@@ -97,6 +138,12 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     echo "$root" > "$st/root"
 
     # qemu's option parser splits on ',': a literal ',' in a path is written ',,'
+    local drive="id=root,file=${IMG_DIR//,/,,}/rootfs.ext4,format=raw,if=none,snapshot=on"
+    if [ "$PERSIST" = 1 ]; then
+        local ov; ov=$(overlay "$root")
+        drive="id=root,file=${ov//,/,,},format=qcow2,if=none"
+    fi
+
     local shares=(-fsdev "local,id=work,path=${root//,/,,},security_model=none"
                   -device virtio-9p-device,fsdev=work,mount_tag=work
                   -fsdev "local,id=sbx,path=${st//,/,,},security_model=none,readonly=on"
@@ -114,7 +161,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -daemonize -pidfile "$st/qemu.pid" \
         -kernel "$IMG_DIR/vmlinux" \
         -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off random.trust_cpu=on tsc=reliable ${CLAUDE_SANDBOX_APPEND:-}" \
-        -drive "id=root,file=$IMG_DIR/rootfs.ext4,format=raw,if=none,snapshot=on" \
+        -drive "$drive" \
         -device virtio-blk-device,drive=root \
         -netdev user,id=n0,hostfwd=tcp:127.0.0.1:0-:22 -device virtio-net-device,netdev=n0 \
         "${shares[@]}" \
@@ -125,6 +172,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
            | awk '/HOST_FORWARD/ && $6 == 22 {print $4; exit}')
     [ -n "$port" ] || { stop_vm "$st"; die "could not determine ssh port"; }
     echo "$port" > "$st/port"
+    [ "$PERSIST" != 1 ] || : > "$st/persist"
 
     # sshd announces itself on the serial console; connecting before that
     # makes slirp's SYN to the guest get lost (-> 1s TCP retransmit)
@@ -145,7 +193,19 @@ session() {   # session <root> <cwd> <remote command>
     mkdir -p "$st"; chmod 700 "$RUNTIME" "$st"
     exec {startfd}>"$st/start.lock" {sessfd}>"$st/session.lock"
     flock "$startfd"
-    running "$st" || boot_vm "$root" "$st"
+    if running "$st"; then
+        # explicit --persist / --no-persist must match the running VM; auto attaches to either
+        if [ "$PERSIST" = 1 ] && [ ! -e "$st/persist" ]; then
+            die "VM for $root is already running without persistence (stop it first)"
+        elif [ "$PERSIST" = 0 ] && [ -e "$st/persist" ]; then
+            die "VM for $root is already running with persistence (stop it first)"
+        fi
+    else
+        if [ "$PERSIST" = auto ]; then   # persistent once used: an overlay exists
+            if [ -f "$(overlay_path "$root")" ]; then PERSIST=1; else PERSIST=0; fi
+        fi
+        boot_vm "$root" "$st"
+    fi
     flock -s "$sessfd"           # taken before releasing start.lock: no stop race
     flock -u "$startfd"
 
@@ -171,10 +231,21 @@ resolve() {   # sets ROOT and CWD from an optional dir argument
     fi
 }
 
+# --persist may appear anywhere before "--"
+args=() seen_dd=
+for a in "$@"; do
+    if [ -z "$seen_dd" ]; then
+        case $a in --persist) PERSIST=1; continue ;; --no-persist) PERSIST=0; continue ;; esac
+    fi
+    [ "$a" != -- ] || seen_dd=1
+    args+=("$a")
+done
+set -- ${args[@]+"${args[@]}"}
+
 cmd=${1:-shell}
 case $cmd in
-    run|enter|shell|exec|stop|list|root) shift || true ;;
-    -h|--help|help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    run|enter|shell|exec|stop|list|list-persistent|root) shift || true ;;
+    -h|--help|help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) cmd=shell ;;
 esac
 
@@ -198,6 +269,18 @@ case $cmd in
     list)
         for st in "$RUNTIME"/*/; do
             [ -f "$st/root" ] && running "$st" || continue
-            printf '%-8s port %-6s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" "$(cat "$st/root")"
+            printf '%-8s port %-6s %-8s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" \
+                "$([ -e "$st/persist" ] && echo persist || echo -)" "$(cat "$st/root")"
+        done ;;
+    list-persistent)
+        # size on disk, last use (overlay mtime), state, root
+        for d in "$PERSIST_DIR"/*/; do
+            [ -f "$d/rootfs.qcow2" ] && [ -f "$d/root" ] || continue
+            root=$(cat "$d/root"); st=$(inst_dir "$root")
+            if [ ! -d "$root" ]; then state=gone
+            elif [ -e "$st/persist" ] && running "$st"; then state=running
+            else state=-; fi
+            printf '%6s  %s  %-7s  %s\n' "$(du -h "$d/rootfs.qcow2" | cut -f1)" \
+                "$(date -r "$d/rootfs.qcow2" '+%Y-%m-%d %H:%M')" "$state" "$root"
         done ;;
 esac

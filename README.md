@@ -41,7 +41,15 @@ outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
 | `sbx exec [dir] -- cmd...` | run a command in the VM                                    |
 | `sbx stop [dir]`           | stop the VM (kills attached sessions)                      |
 | `sbx list`                 | running instances                                          |
+| `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists) |
 | `sbx root [dir]`           | print the sandbox root containing dir (exit 1 if none)     |
+
+Add `--persist` to `shell`, `run`, `enter` or `exec` to keep rootfs changes
+across VM restarts (see below). Once a sandbox root has been started with
+`--persist`, later starts use its overlay automatically; `--no-persist` boots a
+throwaway VM instead (the overlay is kept). Without either flag a session
+attaches to whatever VM is running; an explicit flag that does not match the
+running VM is refused until it is stopped.
 
 ## Configuration
 
@@ -61,6 +69,12 @@ Image user (name, uid, gid) and timezone are taken from the build host.
   Claude Code comes from Anthropic's apt repo. The disk is attached with
   `snapshot=on`: **changes outside the shared directories are discarded when
   the VM stops** (packages you need permanently go into `EXTRA_PACKAGES`).
+  With `--persist` the disk is instead a qcow2 overlay on the image at
+  `$XDG_DATA_HOME/claude-sandbox/<hash>/rootfs.qcow2` (one per sandbox root,
+  outside every share so the guest cannot touch it; override the directory
+  with `CLAUDE_SANDBOX_PERSIST_DIR`). Before such a VM is stopped the guest
+  is told to `sync`. Delete the overlay to reset. Rebuilding
+  the image invalidates existing overlays.
 - **Init**: `rootfs/sandbox-init` replaces systemd: mounts, then `exec sshd`.
   The kernel configures the network (`ip=`, qemu user-mode networking).
 - **Shares** (virtio-9p): the sandbox root and `~/.claude` at their host
