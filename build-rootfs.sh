@@ -6,11 +6,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/out
 # config file; variables already set in the environment win
-_env=$(declare -p SUITE MIRROR IMAGE_SIZE EXTRA_PACKAGES 2>/dev/null || true)
+_env=$(declare -p SUITE MIRROR SECURITY_MIRROR IMAGE_SIZE EXTRA_PACKAGES 2>/dev/null || true)
 [ ! -f "$here/sandbox.conf" ] || . "$here/sandbox.conf"
 eval "$_env"
 SUITE=${SUITE:-trixie}
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
+SECURITY_MIRROR=${SECURITY_MIRROR:-http://deb.debian.org/debian-security}
 IMAGE_SIZE=${IMAGE_SIZE:-8G}             # sparse; guest-visible disk size
 GUEST_USER=${GUEST_USER:-$(id -un)}
 GUEST_UID=${GUEST_UID:-$(id -u)}
@@ -37,6 +38,15 @@ if [ ! -r "$CLAUDE_KEY" ]; then
     curl -sSfL -o "$CLAUDE_KEY" "$CLAUDE_KEY_URL"
 fi
 
+# stable releases get their security and point-update suites, so the image is
+# built patched and apt in the guest sees fixes too; sid/unstable have neither
+sources=("deb $MIRROR $SUITE main")
+case $SUITE in
+    sid|unstable|experimental) ;;
+    *) sources+=("deb $MIRROR $SUITE-updates main"
+                 "deb $SECURITY_MIRROR $SUITE-security main") ;;
+esac
+
 tmp=$out/rootfs.ext4.tmp
 rm -f "$tmp"
 mmdebstrap --mode=unshare --variant=minbase --format=ext4 \
@@ -53,7 +63,7 @@ mmdebstrap --mode=unshare --variant=minbase --format=ext4 \
     --customize-hook="upload $here/rootfs/sandbox-init /sbin/sandbox-init" \
     --customize-hook="$here/rootfs/customize.sh \"\$1\" $GUEST_USER $GUEST_UID $GUEST_GID $GUEST_TZ" \
     "$SUITE" "$tmp" \
-    "deb $MIRROR $SUITE main" \
+    "${sources[@]}" \
     "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main"
 
 # grow to IMAGE_SIZE (sparse) so the guest has room to work
