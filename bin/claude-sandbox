@@ -49,6 +49,7 @@ SHARE_NET=${CLAUDE_SANDBOX_SHARE_NETWORK:-auto}   # 1, 0, or auto: attach to eit
 ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
 BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
 ALLOWED_NETWORKS=${CLAUDE_SANDBOX_ALLOWED_NETWORKS-${ALLOWED_NETWORKS-}}
+GIT_READONLY=${CLAUDE_SANDBOX_GIT_READONLY:-${GIT_READONLY:-1}}
 NS_DNS=169.254.1.53   # DNS address inside the filter namespace (pasta forwards it to the host's resolver)
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
@@ -140,6 +141,28 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
         fi
     done
     rm -f "$st/qemu.pid" "$st/passt.pid" "$st/pasta.pid" "$st/passt.sock" "$st/nft.rules" "$st/sharenet" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
+}
+
+# Git metadata is read-only for the VM: a guest that could write .git/config
+# (core.fsmonitor, core.hooksPath, filters) or .git/hooks would run code on
+# the host at the next `git status` there. The guest is root (sudo), so a
+# read-only mount inside it would not hold: instead qemu runs under bwrap
+# (rootless) with every .git directory of the root bound read-only, so its 9p
+# server answers EROFS. Covers .git dirs up to GIT_DEPTH levels deep (nested
+# clones, not node_modules & co.); repos created later inside the VM are
+# writable and should be treated as untrusted.
+GIT_DEPTH=4
+jail_cmd() {   # jail_cmd <root>: sets JAIL to the command prefix for qemu (maybe empty)
+    local root=$1 g binds=()
+    JAIL=()
+    [ "$GIT_READONLY" = 1 ] || return 0
+    while IFS= read -r -d '' g; do
+        binds+=(--ro-bind "$g" "$g")
+    done < <(find "$root" -maxdepth "$GIT_DEPTH" \( -name .git -type d -print0 -prune \) \
+                 -o \( -name node_modules -o -name .venv -o -name target \) -prune 2>/dev/null)
+    [ ${#binds[@]} -gt 0 ] || return 0
+    command -v bwrap >/dev/null || die "bwrap not found (package bubblewrap), or set GIT_READONLY=0"
+    JAIL=(bwrap --dev-bind / / "${binds[@]}" --)
 }
 
 # addresses <NAME>: the entries of setting NAME as IPv4 addresses/CIDRs, one
@@ -282,9 +305,10 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     # - outbound via passt (see start_net), DNS at 10.0.2.3. No inbound ports.
     # - ssh via slirp with restrict=on: the guest cannot send anything out on
     #   it, only the hostfwd comes in (port 0: slirp picks a free one).
+    jail_cmd "$root"
     start_net "$st" || { stop_vm "$st"; die "network backend failed to start"; }
 
-    qemu-system-x86_64 \
+    ${JAIL[@]+"${JAIL[@]}"} qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
         -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
         -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \

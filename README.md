@@ -12,7 +12,7 @@ directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 echo "source $(pwd)/shell/claude-sandbox.bash" >> ~/.bashrc
 ```
 
-Requirements: `qemu-system-x86_64` (≥ 7.2), `passt` (passt and pasta), `nftables`, `iproute2`, `mmdebstrap`, e2fsprogs, `socat`, kernel
+Requirements: `qemu-system-x86_64` (≥ 7.2), `passt` (passt and pasta), `nftables`, `iproute2`, `bubblewrap`, `mmdebstrap`, e2fsprogs, `socat`, kernel
 build tools (`gcc make flex bison bc perl binutils libelf-dev curl xz-utils`), read/write access to `/dev/kvm`.
 
 ## Usage
@@ -78,10 +78,25 @@ the running VM is refused; without it a session attaches to whatever runs
 
 `sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the
 image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`,
-`ALLOW_PORTS`, `BLOCKED_NETWORKS`, `ALLOWED_NETWORKS` at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
+`ALLOW_PORTS`, `BLOCKED_NETWORKS`, `ALLOWED_NETWORKS`, `GIT_READONLY` at
+runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
 environment variables. `CLAUDE_SANDBOX_VERBOSE=1` prints the boot time.
 
 Image user (name, uid, gid) and timezone are taken from the build host.
+
+### Read-only git
+
+With `GIT_READONLY=1` (default) every `.git` directory in the sandbox root,
+up to 4 levels deep (`node_modules`, `.venv`, `target` skipped), is read-only
+for the VM: reading git history, `git diff`, `git log`, `git status` work;
+`git commit`, `fetch`, `checkout` and the like fail inside the VM, do them on
+the host. This keeps the guest from writing `.git/config` (`core.fsmonitor`,
+`core.hooksPath`, filter drivers) or `.git/hooks`, which would run on the
+host at your next git command there. It is enforced on the host: qemu runs
+under `bwrap` (rootless) with those directories bound read-only, so even
+root in the guest gets "Read-only file system". Directories are found when
+the VM starts; repositories created or cloned inside the VM later are
+writable, treat them as untrusted. Set `GIT_READONLY=0` to turn this off.
 
 ## How it works
 
@@ -146,3 +161,8 @@ DNS, and other machines only on `ALLOW_PORTS` (`ALLOWED_NETWORKS`: on any
 port). A port is not a protocol:
 anything listening on an allowed port is reachable, and traffic can be
 tunnelled through it. DNS queries go out unfiltered.
+
+Files the VM writes can still run on the host when you use them there:
+`.claude/settings.json` hooks (in the project and in the shared
+`~/.claude`), `.envrc`, `.vscode/tasks.json`, Makefiles, package scripts.
+Only `.git` is protected (see Read-only git).
