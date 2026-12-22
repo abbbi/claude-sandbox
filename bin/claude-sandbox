@@ -215,7 +215,8 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
             kill "$pid" 2>/dev/null || true
         fi
     done
-    rm -f "$st/qemu.pid" "$st/passt.pid" "$st/pasta.pid" "$st/passt.sock" "$st/nft.rules" "$st/sharenet" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
+    rm -f "$st/qemu.pid" "$st/passt.pid" "$st/pasta.pid" "$st/passt.sock" "$st/nft.rules" "$st/sharenet" "$st/port" "$st/mon.sock" "$st/persist"
+    rm -rf "$st/guest"
 }
 
 # The state dir is removed when its VM stops, lock files included. A process
@@ -381,14 +382,17 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     command -v passt >/dev/null || die "passt not found (package passt)"
     [ "$SHARE_NET" != auto ] || SHARE_NET=0
     stop_vm "$st"
+    # only $st/guest is shared with the VM (read-only, at /run/sandbox): what
+    # the guest needs, not the host's control files (pids, sockets, rules)
+    mkdir -m 700 "$st/guest"
     name=$(basename "$root" | tr -c 'A-Za-z0-9-\n' '-' | cut -c1-63)
     {
         printf 'SBX_NAME=%q\n' "$name"
         printf 'SBX_WORK=%q\n' "$root"
         [ -d "$CLAUDE_DIR" ] && printf 'SBX_CLAUDE_DIR=%q\n' "$CLAUDE_DIR"
-    } > "$st/env"
+    } > "$st/guest/env"
     if [ -f "$HOME/.claude.json" ]; then
-        install -m 600 "$HOME/.claude.json" "$st/claude.json"
+        install -m 600 "$HOME/.claude.json" "$st/guest/claude.json"
     fi
     : > "$st/console.log"
     echo "$root" > "$st/root"
@@ -408,7 +412,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
 
     local shares=(-fsdev "local,id=work,path=${root//,/,,},security_model=none"
                   -device virtio-9p-device,fsdev=work,mount_tag=work
-                  -fsdev "local,id=sbx,path=${st//,/,,},security_model=none,readonly=on"
+                  -fsdev "local,id=sbx,path=${st//,/,,}/guest,security_model=none,readonly=on"
                   -device virtio-9p-device,fsdev=sbx,mount_tag=sbx)
     [ -d "$CLAUDE_DIR" ] && shares+=(-fsdev "local,id=claude,path=${CLAUDE_DIR//,/,,},security_model=none"
                                      -device virtio-9p-device,fsdev=claude,mount_tag=claude)
@@ -511,7 +515,7 @@ session() {   # session <root> <cwd> <remote command>
     # read-only at /run/sandbox (values stay out of ssh's command line)
     local envfile= pre=
     if [ "$SHARE_ENV" = 1 ]; then
-        envfile=$st/hostenv.$$
+        envfile=$st/guest/hostenv.$$
         (umask 077; host_env > "$envfile")
         pre=". /run/sandbox/hostenv.$$; "
     fi
