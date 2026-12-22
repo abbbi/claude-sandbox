@@ -218,6 +218,37 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
     rm -f "$st/qemu.pid" "$st/passt.pid" "$st/pasta.pid" "$st/passt.sock" "$st/nft.rules" "$st/sharenet" "$st/port" "$st/mon.sock" "$st/env" "$st/claude.json" "$st/persist" "$st"/hostenv.*
 }
 
+# The state dir is removed when its VM stops, lock files included. A process
+# may have opened start.lock just before that and then waits on (or gets) a
+# lock on the removed file, so every lock taker checks that the file it locked
+# is still the one at the path, and starts over if not.
+same_file() {   # same_file <path> <fd>
+    [ "$(stat -c %d:%i "$1" 2>/dev/null)" = "$(stat -L -c %d:%i "/dev/fd/$2" 2>/dev/null)" ]
+}
+
+lock_start() {   # lock_start <statedir> [create]: exclusive start.lock in $startfd
+    local st=$1    # without create: fails if there is no state dir
+    while :; do
+        if [ "${2:-}" = create ]; then
+            mkdir -p "$st"; chmod 700 "$RUNTIME" "$st"
+        fi
+        if ! { exec {startfd}>"$st/start.lock"; } 2>/dev/null; then
+            [ "${2:-}" = create ] && continue || return 1   # removed meanwhile
+        fi
+        flock "$startfd"
+        same_file "$st/start.lock" "$startfd" && return 0
+        exec {startfd}>&-
+    done
+}
+
+remove_state() {   # remove_state <statedir>   (caller holds start.lock, VM stopped)
+    local st=$1 gone=$1.gone.$$
+    # renamed first: a new start creates a fresh dir and never opens a lock
+    # file in the one being deleted
+    case $st in "$RUNTIME"/?*) ;; *) return 0 ;; esac
+    mv -T -- "$st" "$gone" 2>/dev/null && rm -rf -- "$gone"
+}
+
 # Git metadata is read-only for the VM: a guest that could write .git/config
 # (core.fsmonitor, core.hooksPath, filters) or .git/hooks would run code on
 # the host at the next `git status` there. The guest is root (sudo), so a
@@ -448,9 +479,8 @@ host_env() {
 session() {   # session <root> <cwd> <remote command>
     local root=$1 cwd=$2 cmd=$3 st rc=0
     st=$(inst_dir "$root")
-    mkdir -p "$st"; chmod 700 "$RUNTIME" "$st"
-    exec {startfd}>"$st/start.lock" {sessfd}>"$st/session.lock"
-    flock "$startfd"
+    lock_start "$st" create
+    exec {sessfd}>"$st/session.lock"
     if running "$st"; then
         [ "$RESET" = 0 ] || die "--reset: VM for $root is running (stop it first)"
         # explicit --persist / --no-persist must match the running VM; auto attaches to either
@@ -492,9 +522,15 @@ session() {   # session <root> <cwd> <remote command>
     [ -z "$envfile" ] || rm -f "$envfile"
     [ "$rc" -ne 255 ] || echo "claude-sandbox: ssh into the VM failed (rc 255), see $st/console.log" >&2
 
-    flock "$startfd"
-    if flock -n -x "$sessfd"; then stop_vm "$st"; fi   # nobody else attached
-    flock -u "$startfd"
+    # If the state dir is gone or new (`stop` ran), our VM is gone too. The
+    # console log is kept when ssh failed, as the message above points to it.
+    exec {startfd}>&-
+    if lock_start "$st" && same_file "$st/session.lock" "$sessfd" \
+        && flock -n -x "$sessfd"; then   # nobody else attached
+        stop_vm "$st"
+        [ "$rc" -eq 255 ] || remove_state "$st"
+    fi
+    exec {startfd}>&- {sessfd}>&-
     return "$rc"
 }
 
@@ -554,8 +590,8 @@ case $cmd in
         resolve "$dir"; session "$ROOT" "$CWD" "$(printf '%q ' "$@")" ;;
     stop)
         resolve "${1:-}"; st=$(inst_dir "$ROOT")
-        [ -d "$st" ] || exit 0
-        exec {startfd}>"$st/start.lock"; flock "$startfd"; stop_vm "$st" ;;
+        lock_start "$st" || exit 0
+        stop_vm "$st"; remove_state "$st" ;;
     list)
         for st in "$RUNTIME"/*/; do
             [ -f "$st/root" ] && running "$st" || continue

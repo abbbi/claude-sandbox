@@ -141,7 +141,8 @@ writable, treat them as untrusted. Set `GIT_READONLY=0` to turn this off.
 - **Instances**: state lives in `$XDG_RUNTIME_DIR/claude-sandbox/<hash>/`
   (pid, ssh port, console log). Each `cd` into the same root attaches another
   ssh session to the same VM; the VM stops when the last session exits
-  (flock-based refcount). The ssh port is picked by qemu (`hostfwd` port 0).
+  (flock-based refcount), and its state dir is removed (kept when ssh
+  failed, for `console.log`). The ssh port is picked by qemu (`hostfwd` port 0).
 - **SSH**: per-install client and host keys in `out/ssh/`. The launcher waits
   for sshd's "Server listening" on the serial console before connecting:
   connecting earlier costs a 1 s TCP retransmit.
