@@ -23,6 +23,10 @@
 #   ALLOW_PORTS (default 80 443) and DNS, never the host, never
 #   BLOCKED_NETWORKS; ALLOWED_NETWORKS on every port. Applies to the whole VM: it must not be running yet.
 #
+#   --debug (anywhere before "--"): boot the guest kernel with verbose logging
+#   (loglevel=7 printk.time=1) into the instance's console.log. Takes effect
+#   only when this call boots the VM.
+#
 #   --share-env (run, enter): pass the host's exported environment into the
 #   session, except host-specific variables (HOME, PATH, SSH_*, XDG_RUNTIME_DIR,
 #   LD_*, ...). The guest's login scripts run afterwards and win (e.g. LANG).
@@ -47,6 +51,7 @@ BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
 PERSIST_DIR=${CLAUDE_SANDBOX_PERSIST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox}
 PERSIST=${CLAUDE_SANDBOX_PERSIST:-auto}   # 1, 0, or auto: 1 if the root already has an overlay
 SHARE_ENV=0
+DEBUG=0
 RESET=0
 SHARE_NET=${CLAUDE_SANDBOX_SHARE_NETWORK:-auto}   # 1, 0, or auto: attach to either, boot filtered
 ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
@@ -393,7 +398,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -monitor "unix:$st/mon.sock,server=on,wait=off" \
         -daemonize -pidfile "$st/qemu.pid" \
         -kernel "$IMG_DIR/vmlinux" \
-        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init random.trust_cpu=on tsc=reliable ${CLAUDE_SANDBOX_APPEND:-}" \
+        -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init random.trust_cpu=on tsc=reliable$([ "$DEBUG" = 0 ] || echo " loglevel=7 printk.time=1")" \
         -drive "$drive" \
         -device virtio-blk-device,drive=root \
         -netdev "stream,id=wan,server=off,addr.type=unix,addr.path=${st//,/,,}/passt.sock" \
@@ -459,6 +464,7 @@ session() {   # session <root> <cwd> <remote command>
         elif [ "$SHARE_NET" = auto ] && [ -e "$st/sharenet" ]; then
             echo "claude-sandbox: note: this VM runs with --share-network (no network filter)" >&2
         fi
+        [ "$DEBUG" = 0 ] || echo "claude-sandbox: note: --debug has no effect, the VM is already running" >&2
     else
         if [ "$RESET" = 1 ]; then   # fresh overlay on the current image
             rm -f "$(overlay_path "$root")"; PERSIST=1
@@ -513,6 +519,7 @@ for a in "$@"; do
             --reset) RESET=1; continue ;;
             --share-env) SHARE_ENV=1; continue ;;
             --share-network) SHARE_NET=1; continue ;;
+            --debug) DEBUG=1; continue ;;
         esac
     fi
     [ "$a" != -- ] || seen_dd=1
@@ -529,6 +536,7 @@ esac
 
 [ "$RESET" = 0 ] || case $cmd in run|enter|shell|exec) ;; *) die "--reset works only with shell, run, enter and exec" ;; esac
 [ "$RESET" = 0 ] || [ "$PERSIST" != 0 ] || die "--reset and --no-persist contradict each other"
+[ "$DEBUG" = 0 ] || case $cmd in run|enter|shell|exec) ;; *) die "--debug works only with shell, run, enter and exec" ;; esac
 [ "$SHARE_ENV" = 0 ] || case $cmd in run|enter) ;; *) die "--share-env works only with run and enter" ;; esac
 
 case $cmd in
@@ -551,9 +559,10 @@ case $cmd in
     list)
         for st in "$RUNTIME"/*/; do
             [ -f "$st/root" ] && running "$st" || continue
-            printf '%-8s port %-6s %-8s %-9s %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" \
+            # pid, ssh port, persist, network, root, run dir (console.log, sockets, ...)
+            printf '%-8s port %-6s %-8s %-9s %s  %s\n' "$(cat "$st/qemu.pid")" "$(cat "$st/port" 2>/dev/null)" \
                 "$([ -e "$st/persist" ] && echo persist || echo -)" \
-                "$([ -e "$st/sharenet" ] && echo net-open || echo net-filt)" "$(cat "$st/root")"
+                "$([ -e "$st/sharenet" ] && echo net-open || echo net-filt)" "$(cat "$st/root")" "[${st%/}]"
         done ;;
     list-persistent)
         # size on disk, last use (overlay mtime), state, image, root, overlay file

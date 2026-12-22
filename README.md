@@ -40,7 +40,7 @@ outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
 | `sbx enter`                | same as `shell`, without checking for a sandbox marker     |
 | `sbx exec [dir] -- cmd...` | run a command in the VM                                    |
 | `sbx stop [dir]`           | stop the VM (kills attached sessions)                      |
-| `sbx list`                 | running instances                                          |
+| `sbx list`                 | running instances: qemu pid, ssh port, persist, network, root, run directory (`console.log`, sockets, pid files) |
 | `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists), image (`current`, `outdated`, `missing`), overlay file path |
 | `sbx prune`                | delete old images that no overlay uses any more (`build-rootfs.sh` runs it) |
 | `sbx root [dir]`           | print the sandbox root containing dir (exit 1 if none)     |
@@ -155,8 +155,9 @@ writable, treat them as untrusted. Set `GIT_READONLY=0` to turn this off.
 | further ssh session                   | ~90 ms   |
 
 `boot-test.sh [dir] [runs]` boots the image standalone and reports timings.
-For kernel debugging: `CLAUDE_SANDBOX_APPEND="loglevel=7 printk.time=1"`,
-then read the instance's `console.log`.
+For kernel debugging: `--debug` (with `shell`, `run`, `enter`, `exec`) boots
+the VM with `loglevel=7 printk.time=1`, then read the instance's
+`console.log`. It only applies when that call boots the VM.
 
 ## Security notes
 
