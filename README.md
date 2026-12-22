@@ -8,7 +8,7 @@ directory mounted at the same path, plus your `~/.claude`. Run `claude` there.
 
 ```sh
 ./build-kernel.sh      # newest 6.18 LTS kernel   -> out/vmlinux       (~90 s)
-./build-rootfs.sh      # Debian + Claude Code     -> out/rootfs.ext4   (~20 s, rootless)
+./build-rootfs.sh      # Debian + Claude Code     -> out/rootfs.ext4   (~20 s, rootless; symlink to out/rootfs-<stamp>.ext4)
 echo "source $(pwd)/shell/claude-sandbox.bash" >> ~/.bashrc
 ```
 
@@ -41,7 +41,8 @@ outside does. Bypass with `builtin cd` or `CLAUDE_SANDBOX_DISABLE=1`.
 | `sbx exec [dir] -- cmd...` | run a command in the VM                                    |
 | `sbx stop [dir]`           | stop the VM (kills attached sessions)                      |
 | `sbx list`                 | running instances                                          |
-| `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists), overlay file path |
+| `sbx list-persistent`      | roots with a persistent overlay: size, last use, state (`running`, `gone` if the root no longer exists), image (`current`, `outdated`, `missing`), overlay file path |
+| `sbx prune`                | delete old images that no overlay uses any more (`build-rootfs.sh` runs it) |
 | `sbx root [dir]`           | print the sandbox root containing dir (exit 1 if none)     |
 
 Add `--persist` to `shell`, `run`, `enter` or `exec` to keep rootfs changes
@@ -49,7 +50,9 @@ across VM restarts (see below). Once a sandbox root has been started with
 `--persist`, later starts use its overlay automatically; `--no-persist` boots a
 throwaway VM instead (the overlay is kept). Without either flag a session
 attaches to whatever VM is running; an explicit flag that does not match the
-running VM is refused until it is stopped.
+running VM is refused until it is stopped. `--reset` (with `shell`, `run`,
+`enter`, `exec`; VM must not be running) discards the root's overlay and
+starts a fresh persistent one on the current image.
 
 Add `--share-env` to `run` or `enter` to pass your exported host environment
 into that session (for example API keys or proxy settings).
@@ -111,8 +114,13 @@ writable, treat them as untrusted. Set `GIT_READONLY=0` to turn this off.
   `$XDG_DATA_HOME/claude-sandbox/<hash>/rootfs.qcow2` (one per sandbox root,
   outside every share so the guest cannot touch it; override the directory
   with `CLAUDE_SANDBOX_PERSIST_DIR`). Before such a VM is stopped the guest
-  is told to `sync`. Delete the overlay to reset. Rebuilding
-  the image invalidates existing overlays.
+  is told to `sync`. Images are versioned: `build-rootfs.sh` writes
+  `out/rootfs-<stamp>.ext4` and repoints the `out/rootfs.ext4` symlink, so
+  an overlay keeps running on the image it was created from after a rebuild
+  (a note at boot says it is older; `--reset` moves it to the current one).
+  Old images are deleted by `sbx prune` once no overlay uses them. The first
+  build after this change renames a plain `out/rootfs.ext4` and repoints
+  existing overlays; their VMs must be stopped for that.
 - **Init**: `rootfs/sandbox-init` replaces systemd: mounts, network setup,
   then `exec sshd`.
 - **Network**: two NICs. Outbound traffic goes through `passt`. Filtered,

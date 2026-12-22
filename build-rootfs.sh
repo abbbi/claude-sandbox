@@ -1,5 +1,7 @@
 #!/bin/bash
-# Build the Debian rootfs with Claude Code -> out/rootfs.ext4 (rootless, via mmdebstrap)
+# Build the Debian rootfs with Claude Code -> out/rootfs-<stamp>.ext4, with
+# out/rootfs.ext4 a symlink to it (rootless, via mmdebstrap). Older images
+# stay while a persistent overlay (claude-sandbox --persist) is based on them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/out
@@ -22,6 +24,9 @@ PACKAGES=openssh-server,sudo,ca-certificates,git,curl,procps,less,vim-tiny,iprou
 for p in ${EXTRA_PACKAGES:-}; do PACKAGES+=",$p"; done
 
 mkdir -p "$out/ssh"
+sbx() { CLAUDE_SANDBOX_IMAGES=$out "$here/bin/claude-sandbox" "$@"; }
+# a plain out/rootfs.ext4 from before versioning becomes rootfs-<mtime>.ext4
+sbx migrate-image || { echo "build-rootfs: fix the above first, nothing built" >&2; exit 1; }
 # per-installation keys: client key to log in, host key so known_hosts is fixed
 [ -f "$out/ssh/id_ed25519" ]   || ssh-keygen -q -t ed25519 -N '' -C sandbox-client -f "$out/ssh/id_ed25519"
 [ -f "$out/ssh/host_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C sandbox-host   -f "$out/ssh/host_ed25519"
@@ -55,5 +60,8 @@ mmdebstrap --mode=unshare --variant=minbase --format=ext4 \
 truncate -s "$IMAGE_SIZE" "$tmp"
 /sbin/e2fsck -fy "$tmp" >/dev/null || [ $? -le 1 ]
 /sbin/resize2fs -f "$tmp" >/dev/null 2>&1
-mv "$tmp" "$out/rootfs.ext4"
-echo "rootfs: $(du -h --apparent-size "$out/rootfs.ext4" | cut -f1) apparent, $(du -h "$out/rootfs.ext4" | cut -f1) on disk"
+img=rootfs-$(date +%Y%m%d-%H%M%S).ext4
+mv "$tmp" "$out/$img"
+ln -sfn "$img" "$out/rootfs.ext4.new" && mv -T "$out/rootfs.ext4.new" "$out/rootfs.ext4"
+echo "rootfs: $img, $(du -h --apparent-size "$out/$img" | cut -f1) apparent, $(du -h "$out/$img" | cut -f1) on disk"
+sbx prune

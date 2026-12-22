@@ -8,13 +8,15 @@
 #   claude-sandbox stop    [dir]    stop the VM (kills attached sessions)
 #   claude-sandbox list             running instances
 #   claude-sandbox list-persistent  roots with a persistent rootfs overlay
+#   claude-sandbox prune            delete old images no overlay uses any more
 #   claude-sandbox root    [dir]    print the sandbox root containing dir (exit 1 if none)
 #
 #   --persist (anywhere before "--"): keep rootfs changes across VM restarts in
 #   a per-root qcow2 overlay under $XDG_DATA_HOME/claude-sandbox (outside the
 #   shared directory, so the guest cannot reach it). Once a root has an
 #   overlay it is used automatically; --no-persist boots a throwaway VM
-#   instead. Delete the overlay to reset.
+#   instead. An overlay stays on the image it was created from, also after a
+#   rebuild; --reset discards it and starts over on the current image.
 #
 #   --share-network (anywhere before "--"): no network filter; the VM can
 #   reach everything, the host included. Without it, the VM reaches only TCP
@@ -45,6 +47,7 @@ BOOT_TIMEOUT=${CLAUDE_SANDBOX_BOOT_TIMEOUT:-15}
 PERSIST_DIR=${CLAUDE_SANDBOX_PERSIST_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/claude-sandbox}
 PERSIST=${CLAUDE_SANDBOX_PERSIST:-auto}   # 1, 0, or auto: 1 if the root already has an overlay
 SHARE_ENV=0
+RESET=0
 SHARE_NET=${CLAUDE_SANDBOX_SHARE_NETWORK:-auto}   # 1, 0, or auto: attach to either, boot filtered
 ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
 BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
@@ -83,6 +86,73 @@ root_id() { printf %s "$1" | sha256sum | cut -c1-12; }
 inst_dir() { echo "$RUNTIME/$(root_id "$1")"; }
 overlay_path() { echo "$PERSIST_DIR/$(root_id "$1")/rootfs.qcow2"; }
 
+# Images: build-rootfs.sh writes out/rootfs-<stamp>.ext4 and points the
+# rootfs.ext4 symlink at it. Overlays are created on the resolved file, so
+# they keep working on their own image after a rebuild.
+canon() { local d; d=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1; echo "$d/$(basename "$1")"; }
+current_image() { readlink -f "$IMG_DIR/rootfs.ext4"; }
+overlays() { local f; for f in "$PERSIST_DIR"/*/rootfs.qcow2; do [ -f "$f" ] && echo "$f"; done; }
+backing_of() {   # backing_of <overlay>: canonical path of its backing image
+    local b
+    b=$(qemu-img info -U --output=json "$1" 2>/dev/null \
+        | sed -n 's/^ *"backing-filename": *"\(.*\)",\{0,1\}$/\1/p' | head -1)
+    [ -n "$b" ] || return 1
+    canon "$b"
+}
+
+# one-time move from a plain out/rootfs.ext4 to a versioned file + symlink;
+# overlays on the plain path are repointed (same bytes: unsafe rebase is exact)
+migrate_image() {
+    local plain=$IMG_DIR/rootfs.ext4 ver ov b failed=0 refs=()
+    if [ -f "$plain" ] && [ ! -L "$plain" ]; then
+        plain=$(canon "$plain")
+        if [ -n "$(overlays)" ]; then
+            command -v qemu-img >/dev/null || die "qemu-img needed to migrate persistent overlays"
+            while read -r ov; do
+                b=$(backing_of "$ov") || die "cannot read backing file of $ov"
+                [ "$b" != "$plain" ] || refs+=("$ov")
+            done < <(overlays)
+        fi
+        ver=rootfs-$(date -r "$plain" +%Y%m%d-%H%M%S).ext4
+        mv "$plain" "$IMG_DIR/$ver"
+        ln -s "$ver" "$plain"
+        echo "claude-sandbox: image moved to $IMG_DIR/$ver" >&2
+        for ov in ${refs[@]+"${refs[@]}"}; do
+            qemu-img rebase -u -F raw -b "$IMG_DIR/$ver" "$ov" \
+                || { echo "claude-sandbox: could not repoint $ov (VM running?)" >&2; failed=1; }
+        done
+    fi
+    # an overlay on the symlink itself would follow it to the next image
+    plain=$(canon "$IMG_DIR/rootfs.ext4")
+    if [ -n "$(overlays)" ]; then
+        while read -r ov; do
+            b=$(backing_of "$ov") || continue
+            [ "$b" != "$plain" ] || { echo "claude-sandbox: $ov still uses $plain: stop its VM and re-run" >&2; failed=1; }
+        done < <(overlays)
+    fi
+    return "$failed"
+}
+
+# delete rootfs-*.ext4 that are neither current nor backing an overlay
+prune_images() {
+    local keep img ov b n=0
+    keep=$(current_image)$'\n'
+    if [ -n "$(overlays)" ]; then
+        command -v qemu-img >/dev/null || die "qemu-img needed to see which images overlays use"
+        while read -r ov; do
+            b=$(backing_of "$ov") || die "cannot read backing file of $ov; nothing deleted"
+            keep+=$(readlink -f "$b")$'\n'
+        done < <(overlays)
+    fi
+    for img in "$IMG_DIR"/rootfs-*.ext4; do
+        [ -f "$img" ] || continue
+        img=$(readlink -f "$img")
+        grep -qxF "$img" <<< "$keep" && continue
+        rm -f "$img"; echo "removed $img"; n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] || echo "no unused images"
+}
+
 # persistent rootfs overlay for <root>: created on first use, backed by the image
 overlay() {   # overlay <root>  -> prints the overlay path
     local root=$1 d p
@@ -98,7 +168,7 @@ overlay() {   # overlay <root>  -> prints the overlay path
     mkdir -p "$d"; chmod 700 "$d"
     echo "$root" > "$d/root"
     if [ ! -f "$d/rootfs.qcow2" ]; then
-        qemu-img create -q -f qcow2 -F raw -b "$(readlink -f "$IMG_DIR/rootfs.ext4")" "$d/rootfs.qcow2.tmp" >&2 \
+        qemu-img create -q -f qcow2 -F raw -b "$(current_image)" "$d/rootfs.qcow2.tmp" >&2 \
             || die "could not create overlay in $d"
         mv "$d/rootfs.qcow2.tmp" "$d/rootfs.qcow2"
     fi
@@ -292,6 +362,12 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     if [ "$PERSIST" = 1 ]; then
         local ov; ov=$(overlay "$root")
         drive="id=root,file=${ov//,/,,},format=qcow2,if=none"
+        local b; b=$(backing_of "$ov") || b=
+        if [ -n "$b" ] && [ ! -f "$b" ]; then
+            stop_vm "$st"; die "image $b of $ov is gone; --reset to start over on the current image"
+        elif [ -n "$b" ] && [ "$(readlink -f "$b")" != "$(current_image)" ]; then
+            echo "claude-sandbox: note: persistent disk is on an older image ($(basename "$b")); --reset moves it to the current one" >&2
+        fi
     fi
 
     local shares=(-fsdev "local,id=work,path=${root//,/,,},security_model=none"
@@ -371,6 +447,7 @@ session() {   # session <root> <cwd> <remote command>
     exec {startfd}>"$st/start.lock" {sessfd}>"$st/session.lock"
     flock "$startfd"
     if running "$st"; then
+        [ "$RESET" = 0 ] || die "--reset: VM for $root is running (stop it first)"
         # explicit --persist / --no-persist must match the running VM; auto attaches to either
         if [ "$PERSIST" = 1 ] && [ ! -e "$st/persist" ]; then
             die "VM for $root is already running without persistence (stop it first)"
@@ -383,6 +460,9 @@ session() {   # session <root> <cwd> <remote command>
             echo "claude-sandbox: note: this VM runs with --share-network (no network filter)" >&2
         fi
     else
+        if [ "$RESET" = 1 ]; then   # fresh overlay on the current image
+            rm -f "$(overlay_path "$root")"; PERSIST=1
+        fi
         if [ "$PERSIST" = auto ]; then   # persistent once used: an overlay exists
             if [ -f "$(overlay_path "$root")" ]; then PERSIST=1; else PERSIST=0; fi
         fi
@@ -430,6 +510,7 @@ for a in "$@"; do
         case $a in
             --persist) PERSIST=1; continue ;;
             --no-persist) PERSIST=0; continue ;;
+            --reset) RESET=1; continue ;;
             --share-env) SHARE_ENV=1; continue ;;
             --share-network) SHARE_NET=1; continue ;;
         esac
@@ -441,11 +522,13 @@ set -- ${args[@]+"${args[@]}"}
 
 cmd=${1:-shell}
 case $cmd in
-    run|enter|shell|exec|stop|list|list-persistent|root) shift || true ;;
+    run|enter|shell|exec|stop|list|list-persistent|prune|migrate-image|root) shift || true ;;
     -h|--help|help) sed -n '2,/^[^#]/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit 0 ;;
     *) cmd=shell ;;
 esac
 
+[ "$RESET" = 0 ] || case $cmd in run|enter|shell|exec) ;; *) die "--reset works only with shell, run, enter and exec" ;; esac
+[ "$RESET" = 0 ] || [ "$PERSIST" != 0 ] || die "--reset and --no-persist contradict each other"
 [ "$SHARE_ENV" = 0 ] || case $cmd in run|enter) ;; *) die "--share-env works only with run and enter" ;; esac
 
 case $cmd in
@@ -473,14 +556,21 @@ case $cmd in
                 "$([ -e "$st/sharenet" ] && echo net-open || echo net-filt)" "$(cat "$st/root")"
         done ;;
     list-persistent)
-        # size on disk, last use (overlay mtime), state, root, overlay file
+        # size on disk, last use (overlay mtime), state, image, root, overlay file
+        cur=$(current_image)
         for d in "$PERSIST_DIR"/*/; do
             [ -f "$d/rootfs.qcow2" ] && [ -f "$d/root" ] || continue
             root=$(cat "$d/root"); st=$(inst_dir "$root")
             if [ ! -d "$root" ]; then state=gone
             elif [ -e "$st/persist" ] && running "$st"; then state=running
             else state=-; fi
-            printf '%6s  %s  %-7s  %s  %s\n' "$(du -h "$d/rootfs.qcow2" | cut -f1)" \
-                "$(date -r "$d/rootfs.qcow2" '+%Y-%m-%d %H:%M')" "$state" "$root" "[${d%/}/rootfs.qcow2]"
+            if ! b=$(backing_of "$d/rootfs.qcow2"); then image=?
+            elif [ ! -f "$b" ]; then image=missing
+            elif [ "$(readlink -f "$b")" = "$cur" ]; then image=current
+            else image=outdated; fi
+            printf '%6s  %s  %-7s  %-8s  %s  %s\n' "$(du -h "$d/rootfs.qcow2" | cut -f1)" \
+                "$(date -r "$d/rootfs.qcow2" '+%Y-%m-%d %H:%M')" "$state" "$image" "$root" "[${d%/}/rootfs.qcow2]"
         done ;;
+    prune) prune_images ;;
+    migrate-image) migrate_image ;;   # used by build-rootfs.sh
 esac
