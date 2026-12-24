@@ -58,8 +58,6 @@ ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
 BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
 ALLOWED_NETWORKS=${CLAUDE_SANDBOX_ALLOWED_NETWORKS-${ALLOWED_NETWORKS-}}
 GIT_READONLY=${CLAUDE_SANDBOX_GIT_READONLY:-${GIT_READONLY:-1}}
-# qemu's seccomp filter (-sandbox); empty = off
-QEMU_SECCOMP=${CLAUDE_SANDBOX_QEMU_SECCOMP-${QEMU_SECCOMP-on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny}}
 NS_DNS=169.254.1.53   # DNS address inside the filter namespace (pasta forwards it to the host's resolver)
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
@@ -426,14 +424,8 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     jail_cmd "$root"
     start_net "$st" || { stop_vm "$st"; die "network backend failed to start"; }
 
-    # seccomp: a compromised qemu cannot start programs, gain privileges,
-    # or use obsolete/resource-control syscalls
-    local sandbox=()
-    [ -z "$QEMU_SECCOMP" ] || sandbox=(-sandbox "$QEMU_SECCOMP")
-
     ${JAIL[@]+"${JAIL[@]}"} qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
-        ${sandbox[@]+"${sandbox[@]}"} \
         -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
         -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
         -nodefaults -no-user-config -display none \
