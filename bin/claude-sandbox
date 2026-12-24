@@ -58,6 +58,8 @@ ALLOW_PORTS=${CLAUDE_SANDBOX_ALLOW_PORTS-${ALLOW_PORTS-80 443}}
 BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
 ALLOWED_NETWORKS=${CLAUDE_SANDBOX_ALLOWED_NETWORKS-${ALLOWED_NETWORKS-}}
 GIT_READONLY=${CLAUDE_SANDBOX_GIT_READONLY:-${GIT_READONLY:-1}}
+# qemu's seccomp filter (-sandbox); empty = off
+QEMU_SECCOMP=${CLAUDE_SANDBOX_QEMU_SECCOMP-${QEMU_SECCOMP-on,obsolete=deny,elevateprivileges=deny,resourcecontrol=deny}}
 NS_DNS=169.254.1.53   # DNS address inside the filter namespace (pasta forwards it to the host's resolver)
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
@@ -374,6 +376,24 @@ start_net() {   # start_net <statedir>
     done
 }
 
+# qemu exited with <rc> before the VM was up: say why, then clean up and die.
+# Its own messages are in qemu.log (until -daemonize detaches, qemu writes
+# errors to stderr); a signal leaves no message, so name it.
+qemu_failed() {   # qemu_failed <statedir> <rc>
+    local st=$1 rc=$2 sig
+    [ ! -s "$st/qemu.log" ] || sed 's/^/  qemu: /' "$st/qemu.log" >&2
+    if [ "$rc" -gt 128 ]; then
+        sig=$(kill -l $((rc - 128)) 2>/dev/null || echo $((rc - 128)))
+        echo "claude-sandbox: qemu was killed by signal SIG$sig" >&2
+        [ "$sig" != SYS ] || echo "claude-sandbox: SIGSYS = a seccomp filter blocked a system call (qemu -sandbox / QEMU_SECCOMP?);" \
+            "the kernel log names it: journalctl -k | grep -i seccomp" >&2
+    elif [ ! -s "$st/qemu.log" ]; then
+        echo "claude-sandbox: qemu exited with status $rc and printed nothing" >&2
+    fi
+    stop_vm "$st"
+    die "qemu failed to start (exit status $rc, log: $st/qemu.log)"
+}
+
 boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     local root=$1 st=$2 t0 name port
     t0=$(ms)
@@ -424,8 +444,15 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     jail_cmd "$root"
     start_net "$st" || { stop_vm "$st"; die "network backend failed to start"; }
 
+    # seccomp: a compromised qemu cannot gain privileges or use
+    # obsolete/resource-control syscalls (spawn=deny would also block the
+    # fork of -daemonize: qemu dies at start)
+    local sandbox=()
+    [ -z "$QEMU_SECCOMP" ] || sandbox=(-sandbox "$QEMU_SECCOMP")
+
     ${JAIL[@]+"${JAIL[@]}"} qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
+        ${sandbox[@]+"${sandbox[@]}"} \
         -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
         -enable-kvm -cpu host -smp "$CPUS" -m "$MEM" \
         -nodefaults -no-user-config -display none \
@@ -441,7 +468,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -netdev user,id=ssh,restrict=on,ipv6=off,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:0-10.0.3.15:22 \
         -device virtio-net-device,netdev=ssh,mac=52:54:00:00:03:0f \
         "${shares[@]}" \
-        || { stop_vm "$st"; die "qemu failed to start"; }
+        </dev/null >"$st/qemu.log" 2>&1 || qemu_failed "$st" $?
 
     # slirp picked a free host port for ssh: ask the monitor which one
     port=$(echo 'info usernet' | socat -t1 - "UNIX-CONNECT:$st/mon.sock" | tr -d '\r' \
@@ -454,7 +481,8 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     # makes slirp's SYN to the guest get lost (-> 1s TCP retransmit)
     local deadline=$(( $(ms) + BOOT_TIMEOUT * 1000 ))
     until grep -qa 'Server listening' "$st/console.log"; do
-        running "$st" || die "VM died during boot, see $st/console.log"
+        running "$st" || { [ ! -s "$st/qemu.log" ] || cat "$st/qemu.log" >&2
+                           die "VM died during boot, see $st/console.log"; }
         [ "$(ms)" -lt "$deadline" ] || { stop_vm "$st"; die "boot timeout, see $st/console.log"; }
         sleep 0.003
     done
