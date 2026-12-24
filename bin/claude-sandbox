@@ -59,7 +59,7 @@ BLOCKED_NETWORKS=${CLAUDE_SANDBOX_BLOCKED_NETWORKS-${BLOCKED_NETWORKS-}}
 ALLOWED_NETWORKS=${CLAUDE_SANDBOX_ALLOWED_NETWORKS-${ALLOWED_NETWORKS-}}
 GIT_READONLY=${CLAUDE_SANDBOX_GIT_READONLY:-${GIT_READONLY:-1}}
 # qemu's seccomp filter (-sandbox); empty = off
-QEMU_SECCOMP=${CLAUDE_SANDBOX_QEMU_SECCOMP-${QEMU_SECCOMP-on,obsolete=deny,elevateprivileges=deny,resourcecontrol=deny}}
+QEMU_SECCOMP=${CLAUDE_SANDBOX_QEMU_SECCOMP-${QEMU_SECCOMP-on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny}}
 NS_DNS=169.254.1.53   # DNS address inside the filter namespace (pasta forwards it to the host's resolver)
 
 die() { echo "claude-sandbox: $*" >&2; exit 1; }
@@ -206,7 +206,8 @@ stop_vm() {   # stop_vm <statedir>   (caller holds start.lock)
             tries=500
         fi
         kill "$pid" 2>/dev/null || true
-        for _ in $(seq "$tries"); do kill -0 "$pid" 2>/dev/null || break; sleep 0.02; done
+        # running(), not kill -0: qemu may be our own child, a zombie until we exit
+        for _ in $(seq "$tries"); do running "$st" || break; sleep 0.02; done
         kill -9 "$pid" 2>/dev/null || true
     fi
     # passt (and pasta around it) exit by themselves once qemu is gone
@@ -377,16 +378,16 @@ start_net() {   # start_net <statedir>
 }
 
 # qemu exited with <rc> before the VM was up: say why, then clean up and die.
-# Its own messages are in qemu.log (until -daemonize detaches, qemu writes
-# errors to stderr); a signal leaves no message, so name it.
+# Its own messages are in qemu.log; a signal (e.g. SIGSYS from its seccomp
+# filter) leaves no message, so name it.
 qemu_failed() {   # qemu_failed <statedir> <rc>
     local st=$1 rc=$2 sig
     [ ! -s "$st/qemu.log" ] || sed 's/^/  qemu: /' "$st/qemu.log" >&2
     if [ "$rc" -gt 128 ]; then
         sig=$(kill -l $((rc - 128)) 2>/dev/null || echo $((rc - 128)))
         echo "claude-sandbox: qemu was killed by signal SIG$sig" >&2
-        [ "$sig" != SYS ] || echo "claude-sandbox: SIGSYS = a seccomp filter blocked a system call (qemu -sandbox / QEMU_SECCOMP?);" \
-            "the kernel log names it: journalctl -k | grep -i seccomp" >&2
+        [ "$sig" != SYS ] || echo "claude-sandbox: SIGSYS = its seccomp filter blocked a system call (QEMU_SECCOMP=$QEMU_SECCOMP);" \
+            "journalctl -k | grep -i seccomp names it, CLAUDE_SANDBOX_QEMU_SECCOMP= turns the filter off" >&2
     elif [ ! -s "$st/qemu.log" ]; then
         echo "claude-sandbox: qemu exited with status $rc and printed nothing" >&2
     fi
@@ -444,13 +445,15 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
     jail_cmd "$root"
     start_net "$st" || { stop_vm "$st"; die "network backend failed to start"; }
 
-    # seccomp: a compromised qemu cannot gain privileges or use
-    # obsolete/resource-control syscalls (spawn=deny would also block the
-    # fork of -daemonize: qemu dies at start)
+    # seccomp: a compromised qemu cannot start programs, gain privileges, or
+    # use obsolete/resource-control syscalls. No -daemonize: its fork and
+    # setsid() are exactly what spawn=deny / elevateprivileges=deny forbid.
+    # Instead qemu starts in the background in its own session (no SIGHUP/
+    # SIGINT from this terminal), without the lock fds.
     local sandbox=()
     [ -z "$QEMU_SECCOMP" ] || sandbox=(-sandbox "$QEMU_SECCOMP")
 
-    ${JAIL[@]+"${JAIL[@]}"} qemu-system-x86_64 \
+    setsid ${JAIL[@]+"${JAIL[@]}"} qemu-system-x86_64 \
         -name "claude-sandbox:$name" \
         ${sandbox[@]+"${sandbox[@]}"} \
         -M microvm,acpi=off,pit=off,pic=off,isa-serial=on,rtc=off \
@@ -458,7 +461,7 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -nodefaults -no-user-config -display none \
         -serial "file:$st/console.log" \
         -monitor "unix:$st/mon.sock,server=on,wait=off" \
-        -daemonize -pidfile "$st/qemu.pid" \
+        -pidfile "$st/qemu.pid" \
         -kernel "$IMG_DIR/vmlinux" \
         -append "console=ttyS0 quiet root=/dev/vda rw rootfstype=ext4 init=/sbin/sandbox-init random.trust_cpu=on tsc=reliable$([ "$DEBUG" = 0 ] || echo " loglevel=7 printk.time=1")" \
         -drive "$drive" \
@@ -468,18 +471,28 @@ boot_vm() {   # boot_vm <root> <statedir>   (caller holds start.lock)
         -netdev user,id=ssh,restrict=on,ipv6=off,net=10.0.3.0/24,hostfwd=tcp:127.0.0.1:0-10.0.3.15:22 \
         -device virtio-net-device,netdev=ssh,mac=52:54:00:00:03:0f \
         "${shares[@]}" \
-        </dev/null >"$st/qemu.log" 2>&1 || qemu_failed "$st" $?
+        </dev/null >"$st/qemu.log" 2>&1 {startfd}>&- {sessfd}>&- &
+    local qpid=$! rc
 
-    # slirp picked a free host port for ssh: ask the monitor which one
-    port=$(echo 'info usernet' | socat -t1 - "UNIX-CONNECT:$st/mon.sock" | tr -d '\r' \
-           | awk '/HOST_FORWARD/ && $6 == 22 {print $4; exit}')
-    [ -n "$port" ] || { stop_vm "$st"; die "could not determine ssh port"; }
+    # slirp picked a free host port for ssh: ask the monitor which one, as
+    # soon as it is up (this also is the "qemu started" check)
+    local deadline=$(( $(ms) + BOOT_TIMEOUT * 1000 ))
+    port=
+    until [ -n "$port" ]; do
+        if ! kill -0 "$qpid" 2>/dev/null; then
+            rc=0; wait "$qpid" || rc=$?
+            qemu_failed "$st" "$rc"
+        fi
+        [ "$(ms)" -lt "$deadline" ] || { stop_vm "$st"; die "qemu did not come up, see $st/qemu.log"; }
+        [ -S "$st/mon.sock" ] && port=$(echo 'info usernet' | socat -t1 - "UNIX-CONNECT:$st/mon.sock" 2>/dev/null \
+            | tr -d '\r' | awk '/HOST_FORWARD/ && $6 == 22 {print $4; exit}') || port=
+        [ -n "$port" ] || sleep 0.003
+    done
     echo "$port" > "$st/port"
     [ "$PERSIST" != 1 ] || : > "$st/persist"
 
     # sshd announces itself on the serial console; connecting before that
     # makes slirp's SYN to the guest get lost (-> 1s TCP retransmit)
-    local deadline=$(( $(ms) + BOOT_TIMEOUT * 1000 ))
     until grep -qa 'Server listening' "$st/console.log"; do
         running "$st" || { [ ! -s "$st/qemu.log" ] || cat "$st/qemu.log" >&2
                            die "VM died during boot, see $st/console.log"; }
