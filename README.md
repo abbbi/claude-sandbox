@@ -81,8 +81,8 @@ the running VM is refused; without it a session attaches to whatever runs
 
 `sandbox.conf` (bash syntax): `EXTRA_PACKAGES`, `SUITE`, `IMAGE_SIZE` for the
 image (re-run `./build-rootfs.sh`), and `MEM`, `CPUS`, `PATTERN`, `CLAUDE_CMD`,
-`ALLOW_PORTS`, `BLOCKED_NETWORKS`, `ALLOWED_NETWORKS`, `GIT_READONLY` at
-runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
+`ALLOW_PORTS`, `BLOCKED_NETWORKS`, `ALLOWED_NETWORKS`, `GIT_READONLY`,
+`QEMU_SECCOMP` (qemu's `-sandbox` seccomp filter, empty = off) at runtime. Runtime values can be overridden with `CLAUDE_SANDBOX_<NAME>`
 environment variables. `CLAUDE_SANDBOX_VERBOSE=1` prints the boot time.
 
 Image user (name, uid, gid) and timezone are taken from the build host.
